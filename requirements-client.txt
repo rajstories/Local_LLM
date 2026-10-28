@@ -1,0 +1,12 @@
+PyQt6>=6.8,<7
+mss>=10.2,<12
+pynput>=1.8,<2
+pyobjc-framework-Cocoa>=11,<13
+pyobjc-framework-Quartz>=11,<13
+pyobjc-framework-Vision>=11,<13
+pyobjc-framework-ScreenCaptureKit>=11,<13
+httpx>=0.28,<1
+pydantic>=2.10,<3
+python-dotenv>=1.0,<2
+Pillow>=11.1,<13
+pyinstaller>=6.12,<7
