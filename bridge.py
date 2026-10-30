@@ -106,3 +106,50 @@ def secret_bytes(value: str) -> bytes:
         raise ValueError("AGENT_SECRET must be exactly 64 hexadecimal characters (32 random bytes)")
     return bytes.fromhex(value)
 
+
+def validate_url(value: str, *, allow_loopback: bool = False) -> str:
+    url = urlsplit(value)
+    loopback = url.hostname == "localhost"
+    try:
+        loopback = loopback or ipaddress.ip_address(url.hostname or "").is_loopback
+    except ValueError:
+        loopback = loopback or False
+    if (
+        url.scheme != "https" and not (allow_loopback and loopback and url.scheme == "http")
+    ) or not url.hostname:
+        raise ValueError("HTTPS required; HTTP is permitted only for explicitly enabled loopback testing")
+    if url.username or url.password or url.query or url.fragment:
+        raise ValueError("URL must not contain credentials, query, or fragment")
+    return value.rstrip("/")
+
+
+def signature(secret: bytes, method: str, path: str, timestamp: str, nonce: str, digest: str) -> str:
+    message = "\n".join(("v1", method.upper(), path, timestamp, nonce, digest)).encode("ascii")
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def signed_headers(secret: bytes, method: str, path: str, body: bytes | bytearray = b"") -> dict[str, str]:
+    stamp, nonce = str(int(time.time())), secrets.token_hex(16)
+    digest = hashlib.sha256(body).hexdigest()
+    return {
+        "X-Agent-Timestamp": stamp,
+        "X-Agent-Nonce": nonce,
+        "X-Agent-Content-SHA256": digest,
+        "X-Agent-Signature": "v1=" + signature(secret, method, path, stamp, nonce, digest),
+        "Content-Type": "application/json",
+        "Content-Length": str(len(body)),
+    }
+
+
+class OneShotBody(httpx.AsyncByteStream):
+    """Owns the only retained serialized payload, releasing it after the final send.
+
+    Connection setup can be retried until iteration starts. Never replay an upload
+    after consumption: its outcome may be unknown and its bytes have been freed.
+    Python/TLS allocators do not provide a secure-zeroization guarantee.
+    """
+
+    def __init__(self, body: bytearray):
+        self.body = body
+        self.started = False
+
