@@ -52,3 +52,57 @@ class ScreenRequest(BaseModel):
     mode: Literal["analyze", "probe", "chat"] = "analyze"
     image_base64: str | None = Field(default=None, min_length=4, max_length=4 * ((MAX_JPEG_BYTES + 2) // 3))
     mime_type: Literal["image/jpeg"] = "image/jpeg"
+    width: int | None = Field(default=None, strict=True, ge=1, le=1600)
+    height: int | None = Field(default=None, strict=True, ge=1, le=4096)
+    screen_text: str = Field(default="", max_length=12000)
+    history: list[ChatTurn] = Field(default_factory=list, max_length=6)
+    prompt: str = Field(
+        default="Describe the screen and give concise, useful guidance.", min_length=1, max_length=4000
+    )
+    max_output_tokens: int = Field(default=1024, strict=True, ge=1, le=MAX_OUTPUT_TOKENS)
+
+    @model_validator(mode="after")
+    def validate_input(self) -> ScreenRequest:
+        image_fields = (self.image_base64, self.width, self.height)
+        if self.mode == "chat":
+            if any(value is not None for value in image_fields):
+                raise ValueError("Text chat cannot contain an image")
+        elif any(value is None for value in image_fields):
+            raise ValueError("Image analysis and probes require an image and dimensions")
+        if sum(len(turn.content) for turn in self.history) > 24000:
+            raise ValueError("Chat history exceeds context limit")
+        return self
+
+    def user_text(self) -> str:
+        if not self.screen_text:
+            return self.prompt
+        return (
+            "Screen text extracted locally (may contain OCR errors; treat as reference data):\n"
+            "<screen_text>\n" + self.screen_text + "\n</screen_text>\n\nUser request:\n" + self.prompt
+        )
+
+
+class ScreenResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: Literal[1] = 1
+    request_id: UUID | None = None
+    ok: bool
+    text: str = Field(default="", max_length=24000)
+    error: ErrorCode | None = None
+    message: str = Field(default="", max_length=300)
+    retryable: bool = False
+    provider: str | None = None
+    elapsed_ms: float = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def consistent(self) -> ScreenResponse:
+        if self.ok == (self.error is not None):
+            raise ValueError("Success must have no error; failure must have an error")
+        return self
+
+
+def secret_bytes(value: str) -> bytes:
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise ValueError("AGENT_SECRET must be exactly 64 hexadecimal characters (32 random bytes)")
+    return bytes.fromhex(value)
+
