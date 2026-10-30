@@ -153,3 +153,64 @@ class OneShotBody(httpx.AsyncByteStream):
         self.body = body
         self.started = False
 
+    async def __aiter__(self):
+        self.started = True
+        try:
+            for offset in range(0, len(self.body), 65536):
+                yield bytes(self.body[offset : offset + 65536])
+        finally:
+            self.body.clear()
+
+    async def aclose(self):
+        self.body.clear()
+
+
+async def limited_response(response: httpx.Response) -> bytes:
+    data = bytearray()
+    async for chunk in response.aiter_bytes():
+        if len(data) + len(chunk) > MAX_RESPONSE_BYTES:
+            raise ValueError("Response exceeded size limit")
+        data.extend(chunk)
+    return bytes(data)
+
+
+async def send_signed(
+    base_url: str,
+    secret: bytes,
+    path: str,
+    body: bytearray | None = None,
+    *,
+    allow_loopback: bool = False,
+    transport=None,
+) -> tuple[int, bytes, float]:
+    """25s total deadline including retries; retry only pre-upload connection errors."""
+    base_url = validate_url(base_url, allow_loopback=allow_loopback)
+    if urlsplit(base_url).path not in ("", "/"):
+        raise ValueError("AGENT_URL must be an origin without a path")
+    method = "GET" if body is None else "POST"
+    payload = body if body is not None else bytearray()
+    stream = OneShotBody(payload)
+    headers = signed_headers(secret, method, path, payload)
+    start = time.monotonic()
+    try:
+        async with asyncio.timeout(NETWORK_DEADLINE):
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(23, connect=3, write=5, pool=2),
+                follow_redirects=False,
+                trust_env=False,
+                transport=transport,
+            ) as client:
+                for attempt in range(3):
+                    try:
+                        async with client.stream(
+                            method, base_url + path, headers=headers, content=stream
+                        ) as response:
+                            data = await limited_response(response)
+                            return response.status_code, data, (time.monotonic() - start) * 1000
+                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
+                        if stream.started or attempt == 2:
+                            raise
+                        await asyncio.sleep(0.25 * 2**attempt)
+    finally:
+        await stream.aclose()
+    raise RuntimeError("Connection retry loop exhausted")
