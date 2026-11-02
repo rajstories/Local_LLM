@@ -121,3 +121,44 @@ class Settings:
             token_parameter,
             credentials,
             reasoning,
+        )
+
+
+class NonceStore:
+    """Atomic replay claims survive restarts; store only nonce and expiry."""
+
+    def __init__(self, path: str):
+        self.path = path
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(path, timeout=1) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE IF NOT EXISTS nonces (nonce TEXT PRIMARY KEY, expires INTEGER NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS nonce_expiry ON nonces(expires)")
+
+    def claim(self, nonce: str, stamp: int) -> None:
+        try:
+            with sqlite3.connect(self.path, timeout=1) as db:
+                db.execute("DELETE FROM nonces WHERE expires < ?", (int(time.time()),))
+                if db.execute("SELECT count(*) FROM nonces").fetchone()[0] >= 10000:
+                    raise BridgeFault(ErrorCode.DEVICE_BUSY, "Authentication capacity reached", 429, True)
+                db.execute("INSERT INTO nonces VALUES (?, ?)", (nonce, stamp + CLOCK_SKEW_SECONDS))
+        except sqlite3.IntegrityError as exc:
+            raise BridgeFault(ErrorCode.REPLAY_DETECTED, "Request already used", 409) from exc
+        except sqlite3.OperationalError as exc:
+            raise BridgeFault(ErrorCode.DEVICE_BUSY, "Authentication store unavailable", 503, True) from exc
+
+
+def authenticate_headers(request: Request, secret: bytes) -> tuple[str, int, str]:
+    stamp = request.headers.get("x-agent-timestamp", "")
+    nonce = request.headers.get("x-agent-nonce", "")
+    digest = request.headers.get("x-agent-content-sha256", "")
+    supplied = request.headers.get("x-agent-signature", "")
+    if not (
+        re.fullmatch(r"[0-9]{10}", stamp)
+        and re.fullmatch(r"[0-9a-f]{32}", nonce)
+        and re.fullmatch(r"[0-9a-f]{64}", digest)
+        and re.fullmatch(r"v1=[0-9a-f]{64}", supplied)
+    ):
+        raise BridgeFault(ErrorCode.AUTH_FAILED, "Authentication required", 401)
+    if abs(time.time() - int(stamp)) > CLOCK_SKEW_SECONDS:
+        raise BridgeFault(ErrorCode.AUTH_FAILED, "Request expired; synchronize clocks", 401)
