@@ -66,3 +66,58 @@ class Settings:
     nonce_db: str
     concurrency: int = 2
     upstream_timeout: float = 6.0
+    token_parameter: str = "max_completion_tokens"
+    chatgpt_credentials: str = ""
+    chatgpt_reasoning: str = "low"
+
+    @classmethod
+    def load(cls) -> Settings:
+        load_dotenv(os.getenv("AGENT_ENV_FILE", ".env"), override=False)
+        provider = os.getenv("VISION_PROVIDER", "gemini").lower()
+        if provider not in {"gemini", "openai", "ollama", "chatgpt"}:
+            raise ValueError("VISION_PROVIDER must be gemini, openai, ollama, or chatgpt")
+        model = os.getenv("VISION_MODEL", "gemini-2.5-flash" if provider == "gemini" else "")
+        if not model or len(model) > 200:
+            raise ValueError("Set VISION_MODEL to an installed/available vision-capable model")
+        key_name = {
+            "gemini": "GEMINI_API_KEY",
+            "openai": "OPENAI_API_KEY",
+            "ollama": "OLLAMA_API_KEY",
+            "chatgpt": "UNUSED_CHATGPT_API_KEY",
+        }[provider]
+        key = os.getenv(key_name, "") if provider != "chatgpt" else ""
+        if provider not in {"ollama", "chatgpt"} and not key:
+            raise ValueError("The selected provider requires its API key")
+        base_url = os.getenv(
+            "VISION_BASE_URL",
+            "http://127.0.0.1:11434" if provider == "ollama" else "https://api.openai.com/v1",
+        )
+        base_url = validate_url(base_url, allow_loopback=True)
+        if provider == "chatgpt" and base_url != RESOURCE:
+            raise ValueError("ChatGPT plan tokens can only be sent to https://api.openai.com/v1")
+        credentials = os.getenv("CHATGPT_CREDENTIALS_FILE", "")
+        if provider == "chatgpt" and not credentials:
+            raise ValueError("Set CHATGPT_CREDENTIALS_FILE to Screen Agent's private OAuth record")
+        reasoning = os.getenv("CHATGPT_REASONING_EFFORT", "low")
+        if reasoning not in {"low", "medium", "high", "xhigh", "max"}:
+            raise ValueError("Invalid CHATGPT_REASONING_EFFORT")
+        concurrency = int(os.getenv("MAX_CONCURRENCY", "2"))
+        max_timeout = 18 if provider == "chatgpt" else 6
+        timeout = float(os.getenv("UPSTREAM_TIMEOUT_SECONDS", str(max_timeout)))
+        if not 1 <= concurrency <= 8 or not 0.1 <= timeout <= max_timeout:
+            raise ValueError(f"MAX_CONCURRENCY must be 1..8 and upstream timeout 0.1..{max_timeout}")
+        token_parameter = os.getenv("OPENAI_TOKEN_PARAMETER", "max_completion_tokens")
+        if token_parameter not in {"max_tokens", "max_completion_tokens"}:
+            raise ValueError("Invalid OPENAI_TOKEN_PARAMETER")
+        return cls(
+            secret_bytes(os.environ["AGENT_SECRET"]),
+            provider,
+            model,
+            key,
+            base_url,
+            os.getenv("NONCE_DB", "nonces.sqlite3"),
+            concurrency,
+            timeout,
+            token_parameter,
+            credentials,
+            reasoning,
