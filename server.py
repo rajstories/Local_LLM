@@ -210,3 +210,37 @@ def decode_image(payload: ScreenRequest) -> bytes:
                     or image.size != (payload.width, payload.height)
                     or image.width * image.height > 4_000_000
                 ):
+                    raise ValueError("Image metadata mismatch")
+                image.verify()
+            with Image.open(io.BytesIO(jpeg)) as image:
+                image.load()  # verify alone does not detect truncated JPEG scan data
+        return jpeg
+    except (
+        ValueError,
+        binascii.Error,
+        OSError,
+        UnidentifiedImageError,
+        Image.DecompressionBombError,
+        Image.DecompressionBombWarning,
+    ) as exc:
+        raise BridgeFault(ErrorCode.IMAGE_CORRUPTION, "Invalid or mismatched JPEG image", 400) from exc
+
+
+def upstream_fault(status: int) -> BridgeFault:
+    if status == 429:
+        return BridgeFault(ErrorCode.DEVICE_BUSY, "Vision provider is rate limited", 429, True)
+    if status in {408, 504}:
+        return BridgeFault(ErrorCode.UPSTREAM_TIMEOUT, "Vision provider timed out", 504, True)
+    return BridgeFault(
+        ErrorCode.UPSTREAM_UNAVAILABLE, "Vision provider could not complete the request", 502, status >= 500
+    )
+
+
+class VisionRouter:
+    """Provider adapter with uniform retry/error semantics and no nested SDK retries."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.http = httpx.AsyncClient(
+            timeout=httpx.Timeout(settings.upstream_timeout, connect=2, pool=1),
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
