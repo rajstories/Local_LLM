@@ -162,3 +162,51 @@ def authenticate_headers(request: Request, secret: bytes) -> tuple[str, int, str
         raise BridgeFault(ErrorCode.AUTH_FAILED, "Authentication required", 401)
     if abs(time.time() - int(stamp)) > CLOCK_SKEW_SECONDS:
         raise BridgeFault(ErrorCode.AUTH_FAILED, "Request expired; synchronize clocks", 401)
+    expected = "v1=" + signature(secret, request.method, request.url.path, stamp, nonce, digest)
+    if request.url.query or not hmac.compare_digest(supplied, expected):
+        raise BridgeFault(ErrorCode.AUTH_FAILED, "Authentication failed", 401)
+    return nonce, int(stamp), digest
+
+
+async def authenticated_body(request: Request) -> bytearray:
+    settings = request.app.state.settings
+    nonce, stamp, digest = authenticate_headers(request, settings.secret)
+    if request.headers.get("content-encoding", "identity") != "identity":
+        raise BridgeFault(ErrorCode.INVALID_REQUEST, "Content encoding not supported", 415)
+    if (
+        request.method == "POST"
+        and request.headers.get("content-type", "").split(";")[0] != "application/json"
+    ):
+        raise BridgeFault(ErrorCode.INVALID_REQUEST, "JSON content type required", 415)
+    length = request.headers.get("content-length")
+    if length and (not length.isdigit() or len(length) > 9 or int(length) > MAX_BODY_BYTES):
+        raise BridgeFault(ErrorCode.PAYLOAD_TOO_LARGE, "Request exceeds size limit", 413)
+    body = bytearray()
+    try:
+        async with asyncio.timeout(4):
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > MAX_BODY_BYTES:
+                    raise BridgeFault(ErrorCode.PAYLOAD_TOO_LARGE, "Request exceeds size limit", 413)
+                body.extend(chunk)
+        if not hmac.compare_digest(hashlib.sha256(body).hexdigest(), digest):
+            raise BridgeFault(ErrorCode.AUTH_FAILED, "Body digest mismatch", 401)
+        await run_in_threadpool(request.app.state.nonces.claim, nonce, stamp)
+        return body
+    except BaseException:
+        body.clear()
+        raise
+
+
+def decode_image(payload: ScreenRequest) -> bytes:
+    try:
+        jpeg = base64.b64decode(payload.image_base64, validate=True)
+        if len(jpeg) > MAX_JPEG_BYTES:
+            raise ValueError("JPEG too large")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(jpeg)) as image:
+                if (
+                    image.format != "JPEG"
+                    or image.size != (payload.width, payload.height)
+                    or image.width * image.height > 4_000_000
+                ):
