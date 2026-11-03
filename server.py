@@ -244,3 +244,51 @@ class VisionRouter:
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(settings.upstream_timeout, connect=2, pool=1),
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
+            follow_redirects=False,
+            trust_env=False,
+        )
+        self.genai = None
+        self.chatgpt = (
+            TokenStore(Path(settings.chatgpt_credentials)) if settings.provider == "chatgpt" else None
+        )
+        self.plan_limited_until = 0.0
+        if settings.provider == "gemini":
+            from google import genai
+            from google.genai import types
+
+            self.genai = genai.Client(
+                api_key=settings.api_key,
+                http_options=types.HttpOptions(
+                    timeout=int(settings.upstream_timeout * 1000),
+                    retry_options=types.HttpRetryOptions(attempts=1),
+                ),
+            )
+
+    async def close(self):
+        await self.http.aclose()
+        if self.genai is not None:
+            await self.genai.aio.aclose()
+            self.genai.close()
+
+    async def once(self, payload: ScreenRequest, jpeg: bytes | None) -> str:
+        cfg = self.settings
+        if cfg.provider == "chatgpt":
+            text = await self.chatgpt_once(payload, jpeg)
+        elif cfg.provider == "gemini":
+            from google.genai import errors, types
+
+            try:
+                result = await self.genai.aio.models.generate_content(
+                    model=cfg.model,
+                    contents=[
+                        types.Content(
+                            role="model" if turn.role == "assistant" else "user",
+                            parts=[types.Part.from_text(text=turn.content)],
+                        )
+                        for turn in payload.history
+                    ]
+                    + [
+                        types.Content(
+                            role="user",
+                            parts=[
+                                types.Part.from_text(text=payload.user_text()),
