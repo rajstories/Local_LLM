@@ -292,3 +292,51 @@ class VisionRouter:
                             role="user",
                             parts=[
                                 types.Part.from_text(text=payload.user_text()),
+                            ]
+                            + ([types.Part.from_bytes(data=jpeg, mime_type="image/jpeg")] if jpeg else []),
+                        )
+                    ],
+                    config=types.GenerateContentConfig(max_output_tokens=payload.max_output_tokens),
+                )
+            except errors.APIError as exc:
+                raise upstream_fault(int(exc.code or 500)) from None
+            if any(
+                str(candidate.finish_reason).endswith("MAX_TOKENS") for candidate in (result.candidates or [])
+            ):
+                raise BridgeFault(
+                    ErrorCode.TOKEN_LIMIT_EXCEEDED, "Provider output reached its token limit", 422
+                )
+            text = result.text or ""
+        else:
+            encoded = base64.b64encode(jpeg).decode("ascii") if jpeg else None
+            headers = {"Authorization": "Bearer " + cfg.api_key} if cfg.api_key else {}
+            if cfg.provider == "openai":
+                endpoint = cfg.base_url + "/chat/completions"
+                body = {
+                    "model": cfg.model,
+                    cfg.token_parameter: payload.max_output_tokens,
+                    "messages": [turn.model_dump() for turn in payload.history]
+                    + [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": payload.user_text()},
+                            ]
+                            + (
+                                [
+                                    {
+                                        "type": "image_url",
+                                        "image_url": {"url": "data:image/jpeg;base64," + encoded},
+                                    },
+                                ]
+                                if encoded
+                                else []
+                            ),
+                        }
+                    ],
+                }
+            else:
+                endpoint = cfg.base_url + "/api/chat"
+                body = {
+                    "model": cfg.model,
+                    "stream": False,
