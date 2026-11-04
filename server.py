@@ -340,3 +340,71 @@ class VisionRouter:
                 body = {
                     "model": cfg.model,
                     "stream": False,
+                    "options": {"num_predict": payload.max_output_tokens},
+                    "messages": [turn.model_dump() for turn in payload.history]
+                    + [
+                        {
+                            "role": "user",
+                            "content": payload.user_text(),
+                            **({"images": [encoded]} if encoded else {}),
+                        }
+                    ],
+                }
+            async with self.http.stream("POST", endpoint, headers=headers, json=body) as response:
+                if response.status_code != 200:
+                    raise upstream_fault(response.status_code)
+                try:
+                    data = json.loads(await limited_response(response))
+                    if cfg.provider == "openai":
+                        choice = data["choices"][0]
+                        finish, text = choice.get("finish_reason"), choice["message"].get("content", "")
+                    else:
+                        finish, text = data.get("done_reason"), data["message"].get("content", "")
+                    if finish == "length":
+                        raise BridgeFault(
+                            ErrorCode.TOKEN_LIMIT_EXCEEDED, "Provider output reached its token limit", 422
+                        )
+                except (ValueError, KeyError, IndexError, TypeError) as exc:
+                    raise BridgeFault(
+                        ErrorCode.UPSTREAM_UNAVAILABLE, "Malformed vision response", 502
+                    ) from exc
+        if not isinstance(text, str) or not text.strip():
+            raise BridgeFault(ErrorCode.UPSTREAM_UNAVAILABLE, "Vision returned no usable text", 502)
+        if len(text) > 24000:
+            raise BridgeFault(
+                ErrorCode.TOKEN_LIMIT_EXCEEDED, "Provider output exceeded the response limit", 422
+            )
+        return text.strip()
+
+    def chatgpt_error(self, code: str, status: int) -> BridgeFault:
+        if code == "subscription_sharing_usage_limit_exceeded":
+            self.plan_limited_until = time.monotonic() + 60
+            return BridgeFault(
+                ErrorCode.DEVICE_BUSY,
+                "ChatGPT plan/app usage limit reached. Check ChatGPT Settings → Usage; retry later.",
+                429,
+            )
+        if status in {401, 403}:
+            return BridgeFault(
+                ErrorCode.UPSTREAM_UNAVAILABLE,
+                "ChatGPT rejected this connection. Check plan eligibility or sign in again.",
+                502,
+            )
+        if code == "subscription_sharing_unsupported_capability":
+            return BridgeFault(
+                ErrorCode.UPSTREAM_UNAVAILABLE, "Selected ChatGPT model does not support this request.", 502
+            )
+        return upstream_fault(status)
+
+    async def chatgpt_once(self, payload: ScreenRequest, jpeg: bytes | None) -> str:
+        if time.monotonic() < self.plan_limited_until:
+            raise self.chatgpt_error("subscription_sharing_usage_limit_exceeded", 429)
+        try:
+            token = await self.chatgpt.access_token(self.http)
+        except AuthError as exc:
+            raise BridgeFault(ErrorCode.UPSTREAM_UNAVAILABLE, str(exc), 502, exc.retryable) from None
+        if payload.prompt == ScreenRequest.model_fields["prompt"].default:
+            payload = payload.model_copy(
+                update={
+                    "prompt": (
+                        "Answer the question in the screen context, if present. For an MCQ return "
