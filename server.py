@@ -463,3 +463,51 @@ class VisionRouter:
             ],
         }
         # This flow does not accept max_output_tokens. The prompt is advisory;
+        # the stream byte, output character, and wall-clock limits are enforced here.
+        async with self.http.stream(
+            "POST",
+            RESOURCE + "/responses",
+            headers={"Authorization": "Bearer " + token, "Accept": "text/event-stream"},
+            json=body,
+        ) as response:
+            body.clear()
+            if response.status_code != 200:
+                try:
+                    error = json.loads(await limited_response(response)).get("error", {})
+                    code = error.get("code", "") if isinstance(error, dict) else ""
+                except (ValueError, TypeError, AttributeError):
+                    code = ""
+                raise self.chatgpt_error(code, response.status_code)
+            pending = bytearray()
+            total, text_length = 0, 0
+            fragments: list[str] = []
+            try:
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > 1_000_000:
+                        raise BridgeFault(
+                            ErrorCode.TOKEN_LIMIT_EXCEEDED, "ChatGPT stream exceeded limit", 422
+                        )
+                    pending.extend(chunk)
+                    # SSE supports LF and CRLF. Parse only complete frames so
+                    # arbitrary TCP boundaries cannot turn partial text into success.
+                    while True:
+                        lf = pending.find(b"\n\n")
+                        crlf = pending.find(b"\r\n\r\n")
+                        endings = [(i, n) for i, n in ((lf, 2), (crlf, 4)) if i >= 0]
+                        if not endings:
+                            break
+                        index, size = min(endings)
+                        frame = bytes(pending[:index])
+                        del pending[: index + size]
+                        data = b"\n".join(
+                            line[5:].lstrip(b" ") for line in frame.splitlines() if line.startswith(b"data:")
+                        )
+                        if not data or data == b"[DONE]":
+                            continue
+                        event = json.loads(data)
+                        kind = event.get("type")
+                        if kind == "response.output_text.delta":
+                            delta = event["delta"]
+                            if not isinstance(delta, str):
+                                raise ValueError("Invalid text delta")
