@@ -511,3 +511,50 @@ class VisionRouter:
                             delta = event["delta"]
                             if not isinstance(delta, str):
                                 raise ValueError("Invalid text delta")
+                            text_length += len(delta)
+                            if text_length > 24000:
+                                raise BridgeFault(
+                                    ErrorCode.TOKEN_LIMIT_EXCEEDED, "ChatGPT output exceeded limit", 422
+                                )
+                            fragments.append(delta)
+                        elif kind == "response.completed":
+                            return "".join(fragments)
+                        elif kind == "response.incomplete":
+                            raise BridgeFault(
+                                ErrorCode.TOKEN_LIMIT_EXCEEDED, "ChatGPT response was incomplete", 422
+                            )
+                        elif kind in {"response.failed", "error"}:
+                            error = event.get("response", {}).get("error") or event.get("error") or event
+                            code = error.get("code", "")
+                            raise self.chatgpt_error(code, 503 if code.endswith("unavailable") else 400)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                raise BridgeFault(ErrorCode.UPSTREAM_UNAVAILABLE, "Malformed ChatGPT stream", 502) from None
+            finally:
+                pending.clear()
+                fragments.clear()
+        raise BridgeFault(ErrorCode.UPSTREAM_UNAVAILABLE, "ChatGPT stream ended before completion", 502, True)
+
+    async def analyze(self, payload: ScreenRequest, jpeg: bytes | None) -> str:
+        async with asyncio.timeout(20):
+            for attempt in range(3):
+                try:
+                    async with asyncio.timeout(self.settings.upstream_timeout):
+                        return await self.once(payload, jpeg)
+                except (TimeoutError, httpx.TimeoutException):
+                    fault = BridgeFault(ErrorCode.UPSTREAM_TIMEOUT, "Vision provider timed out", 504, True)
+                except httpx.TransportError:
+                    fault = BridgeFault(
+                        ErrorCode.UPSTREAM_UNAVAILABLE, "Vision provider connection failed", 502, True
+                    )
+                except BridgeFault as exc:
+                    fault = exc
+                if not fault.retryable or attempt == 2:
+                    raise fault
+                await asyncio.sleep(0.25 * 2**attempt)
+        raise RuntimeError("Provider retry loop exhausted")
+
+
+def create_app(settings: Settings | None = None, vision=None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        cfg = settings or Settings.load()
