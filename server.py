@@ -558,3 +558,65 @@ def create_app(settings: Settings | None = None, vision=None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         cfg = settings or Settings.load()
+        app.state.settings = cfg
+        app.state.nonces = await run_in_threadpool(NonceStore, cfg.nonce_db)
+        app.state.vision = vision or VisionRouter(cfg)
+        app.state.slots = asyncio.Queue(maxsize=cfg.concurrency)
+        for index in range(cfg.concurrency):
+            app.state.slots.put_nowait(index)
+        try:
+            yield
+        finally:
+            await app.state.vision.close()
+
+    app = FastAPI(
+        title="Screen Agent",
+        version="1.0.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        redirect_slashes=False,
+    )
+    router = APIRouter()
+
+    def failed(fault: BridgeFault, request_id=None, start=None):
+        response = ScreenResponse(
+            ok=False,
+            request_id=request_id,
+            error=fault.code,
+            message=fault.message,
+            retryable=fault.retryable,
+            elapsed_ms=(time.monotonic() - start) * 1000 if start else 0,
+        )
+        return JSONResponse(
+            response.model_dump(mode="json"), status_code=fault.status, headers={"Cache-Control": "no-store"}
+        )
+
+    @router.get("/health")
+    async def health(request: Request):
+        try:
+            body = await authenticated_body(request)
+            has_body = bool(body)
+            body.clear()
+            if has_body:
+                raise BridgeFault(ErrorCode.INVALID_REQUEST, "Health requests must have an empty body", 400)
+            return JSONResponse(
+                {"ok": True, "version": 1, "status": "ready"}, headers={"Cache-Control": "no-store"}
+            )
+        except BridgeFault as fault:
+            return failed(fault)
+        except (TimeoutError, ClientDisconnect):
+            return failed(BridgeFault(ErrorCode.INVALID_REQUEST, "Request body incomplete", 408))
+
+    @router.post("/v1/screen", response_model=ScreenResponse)
+    async def screen(request: Request):
+        start, request_id, slot = time.monotonic(), None, None
+        payload, jpeg, body = None, None, None
+        try:
+            # Authenticate before consuming a capacity slot or a large upload.
+            authenticate_headers(request, request.app.state.settings.secret)
+            try:
+                slot = request.app.state.slots.get_nowait()
+            except asyncio.QueueEmpty:
+                raise BridgeFault(
