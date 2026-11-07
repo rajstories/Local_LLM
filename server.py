@@ -620,3 +620,65 @@ def create_app(settings: Settings | None = None, vision=None) -> FastAPI:
                 slot = request.app.state.slots.get_nowait()
             except asyncio.QueueEmpty:
                 raise BridgeFault(
+                    ErrorCode.DEVICE_BUSY, "Bridge is processing another request", 429, True
+                ) from None
+            async with asyncio.timeout(23):
+                body = await authenticated_body(request)
+                try:
+                    payload = ScreenRequest.model_validate_json(body)
+                    request_id = payload.request_id
+                except ValidationError as exc:
+                    code = (
+                        ErrorCode.TOKEN_LIMIT_EXCEEDED
+                        if any(e["loc"] == ("max_output_tokens",) for e in exc.errors(include_input=False))
+                        else ErrorCode.INVALID_REQUEST
+                    )
+                    raise BridgeFault(code, "Request does not match protocol limits", 422) from None
+                finally:
+                    body.clear()
+                jpeg = await run_in_threadpool(decode_image, payload) if payload.mode != "chat" else None
+                payload.image_base64 = None  # downstream receives decoded JPEG separately
+                if payload.mode == "probe":
+                    text, provider = "JPEG accepted; authenticated bridge is ready.", "probe"
+                else:
+                    text = await request.app.state.vision.analyze(payload, jpeg)
+                    provider = request.app.state.settings.provider
+                response = ScreenResponse(
+                    ok=True,
+                    request_id=request_id,
+                    text=text,
+                    provider=provider,
+                    elapsed_ms=(time.monotonic() - start) * 1000,
+                )
+                return JSONResponse(response.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+        except BridgeFault as fault:
+            return failed(fault, request_id, start)
+        except TimeoutError:
+            return failed(
+                BridgeFault(ErrorCode.UPSTREAM_TIMEOUT, "Request deadline exceeded", 504, True),
+                request_id,
+                start,
+            )
+        except ClientDisconnect:
+            return failed(
+                BridgeFault(ErrorCode.INVALID_REQUEST, "Client disconnected", 400), request_id, start
+            )
+        except Exception as exc:
+            LOG.error("Bridge failure type=%s", type(exc).__name__)
+            return failed(
+                BridgeFault(ErrorCode.INTERNAL_ERROR, "Bridge could not complete the request", 500),
+                request_id,
+                start,
+            )
+        finally:
+            if body is not None:
+                body.clear()
+            payload, jpeg = None, None
+            if slot is not None:
+                request.app.state.slots.put_nowait(slot)
+
+    app.include_router(router)
+    return app
+
+
+app = create_app()
