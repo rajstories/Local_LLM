@@ -80,3 +80,44 @@ async def test_health_and_probe_and_inference(harness):
     assert vision.calls == 0
     result = await post(client, live=True)
     assert result.status_code == 200 and result.json()["text"] == "A blue test image."
+    assert vision.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_authentication_tampering_and_replay(harness):
+    client, _, _ = harness
+    assert (await client.get("/health")).status_code == 401
+    assert (await client.get("/docs")).status_code == 404
+    body = synthetic_request().model_dump_json().encode()
+    headers = signed_headers(SECRET, "POST", "/v1/screen", body)
+    assert (await client.post("/v1/screen", content=body + b" ", headers=headers)).status_code == 401
+    assert (await client.post("/v1/screen", content=body, headers=headers)).status_code == 200
+    replay = await client.post("/v1/screen", content=body, headers=headers)
+    assert replay.status_code == 409 and replay.json()["error"] == "REPLAY_DETECTED"
+    wrong = signed_headers(b"x" * 32, "POST", "/v1/screen", body)
+    assert (await client.post("/v1/screen", content=body, headers=wrong)).status_code == 401
+    expired = signed_headers(SECRET, "POST", "/v1/screen", body)
+    expired["X-Agent-Timestamp"] = str(int(time.time()) - 120)
+    expired["X-Agent-Signature"] = "v1=" + signature(
+        SECRET,
+        "POST",
+        "/v1/screen",
+        expired["X-Agent-Timestamp"],
+        expired["X-Agent-Nonce"],
+        expired["X-Agent-Content-SHA256"],
+    )
+    assert (await client.post("/v1/screen", content=body, headers=expired)).status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes,code,status",
+    [
+        ({"image_base64": "!!!!"}, "IMAGE_CORRUPTION", 400),
+        ({"width": 2}, "IMAGE_CORRUPTION", 400),
+        ({"max_output_tokens": 2049}, "TOKEN_LIMIT_EXCEEDED", 422),
+        ({"max_output_tokens": "20"}, "TOKEN_LIMIT_EXCEEDED", 422),
+        ({"extra": True}, "INVALID_REQUEST", 422),
+        ({"width": 1601}, "INVALID_REQUEST", 422),
+    ],
+)
