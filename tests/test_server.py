@@ -42,3 +42,41 @@ class FakeVision:
 
 @pytest_asyncio.fixture
 async def harness(tmp_path):
+    cfg = Settings(
+        SECRET,
+        "ollama",
+        "test-vision",
+        "",
+        "http://127.0.0.1:11434",
+        str(tmp_path / "nonce.sqlite3"),
+        concurrency=1,
+    )
+    vision = FakeVision()
+    app = create_app(cfg, vision)
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://bridge.test"
+        ) as client:
+            yield client, vision, app
+
+
+async def post(client, *, live=False, changes=None, headers=None):
+    values = synthetic_request(live=live).model_dump(mode="json")
+    values.update(changes or {})
+    body = json.dumps(values).encode()
+    return await client.post(
+        "/v1/screen", content=body, headers=headers or signed_headers(SECRET, "POST", "/v1/screen", body)
+    )
+
+
+@pytest.mark.asyncio
+async def test_health_and_probe_and_inference(harness):
+    client, vision, _ = harness
+    health = await client.get("/health", headers=signed_headers(SECRET, "GET", "/health"))
+    assert health.status_code == 200
+    result = await post(client)
+    assert result.status_code == 200
+    assert ScreenResponse.model_validate(result.json()).provider == "probe"
+    assert vision.calls == 0
+    result = await post(client, live=True)
+    assert result.status_code == 200 and result.json()["text"] == "A blue test image."
