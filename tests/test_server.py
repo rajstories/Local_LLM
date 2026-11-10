@@ -121,3 +121,42 @@ async def test_authentication_tampering_and_replay(harness):
         ({"width": 1601}, "INVALID_REQUEST", 422),
     ],
 )
+async def test_schema_and_corruption(harness, changes, code, status):
+    client, vision, _ = harness
+    result = await post(client, changes=changes)
+    assert result.status_code == status and result.json()["error"] == code
+    assert vision.calls == 0
+    assert "image_base64" not in result.text
+
+
+@pytest.mark.asyncio
+async def test_non_jpeg_and_truncated_jpeg(harness):
+    client, _, _ = harness
+    with Image.new("RGB", (1, 1)) as img, io.BytesIO() as output:
+        img.save(output, "PNG")
+        encoded = base64.b64encode(output.getvalue()).decode()
+    assert (await post(client, changes={"image_base64": encoded})).json()["error"] == "IMAGE_CORRUPTION"
+    jpeg = base64.b64decode(synthetic_request().image_base64)[:-20]
+    assert (await post(client, changes={"image_base64": base64.b64encode(jpeg).decode()})).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_body_limit_including_chunked(harness):
+    client, _, _ = harness
+    body = b"x" * (bridge.MAX_BODY_BYTES + 1)
+    headers = signed_headers(SECRET, "POST", "/v1/screen", body)
+    assert (await client.post("/v1/screen", content=body, headers=headers)).status_code == 413
+    headers.pop("Content-Length")
+
+    async def chunks():
+        yield body[:100]
+        yield body[100:]
+
+    result = await client.post("/v1/screen", content=chunks(), headers=headers)
+    assert result.status_code == 413
+
+
+@pytest.mark.asyncio
+async def test_busy_no_queue_and_slot_release(harness):
+    client, vision, app = harness
+    vision.wait = asyncio.Event()
