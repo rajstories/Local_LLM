@@ -160,3 +160,77 @@ async def test_body_limit_including_chunked(harness):
 async def test_busy_no_queue_and_slot_release(harness):
     client, vision, app = harness
     vision.wait = asyncio.Event()
+    pending = asyncio.create_task(post(client, live=True))
+    for _ in range(200):
+        if vision.calls:
+            break
+        await asyncio.sleep(0.005)
+    assert vision.calls == 1
+    busy = await post(client, live=True)
+    assert busy.status_code == 429 and busy.json()["error"] == "DEVICE_BUSY"
+    vision.wait.set()
+    assert (await pending).status_code == 200
+    assert app.state.slots.qsize() == 1
+    assert (await post(client)).status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fault,code,status",
+    [
+        (TimeoutError(), "UPSTREAM_TIMEOUT", 504),
+        (
+            BridgeFault(ErrorCode.UPSTREAM_UNAVAILABLE, "Provider unavailable", 502),
+            "UPSTREAM_UNAVAILABLE",
+            502,
+        ),
+        (RuntimeError("sensitive internal detail"), "INTERNAL_ERROR", 500),
+    ],
+)
+async def test_fallthrough(harness, fault, code, status):
+    client, vision, app = harness
+    vision.fault = fault
+    result = await post(client, live=True)
+    assert result.status_code == status and result.json()["error"] == code
+    assert "sensitive" not in result.text
+    assert app.state.slots.qsize() == 1
+
+
+@pytest.mark.asyncio
+async def test_transport_releases_body(harness):
+    _, _, app = harness
+    body = bytearray(synthetic_request().model_dump_json().encode())
+    status, raw, _ = await bridge.send_signed(
+        "https://bridge.test", SECRET, "/v1/screen", body, transport=httpx.ASGITransport(app=app)
+    )
+    assert status == 200 and json.loads(raw)["ok"]
+    assert body == bytearray()
+
+
+@pytest.mark.asyncio
+async def test_persistent_replay(tmp_path):
+    from server import NonceStore
+
+    path = str(tmp_path / "nonces.sqlite3")
+    NonceStore(path).claim("nonce", int(time.time()))
+    with pytest.raises(BridgeFault, match="already used"):
+        NonceStore(path).claim("nonce", int(time.time()))
+
+
+@pytest.mark.asyncio
+async def test_provider_backoff_timeout_and_recovery(tmp_path, monkeypatch):
+    cfg = Settings(
+        SECRET, "ollama", "test", "", "http://127.0.0.1:11434", str(tmp_path / "nonce"), upstream_timeout=0.02
+    )
+    router = VisionRouter(cfg)
+    calls, sleeps = [], []
+    real_sleep = asyncio.sleep
+
+    async def once(payload, jpeg):
+        calls.append(1)
+        if len(calls) < 3:
+            raise httpx.ConnectError("connection failed")
+        return "recovered"
+
+    async def sleep(delay):
+        sleeps.append(delay)
