@@ -234,3 +234,62 @@ async def test_provider_backoff_timeout_and_recovery(tmp_path, monkeypatch):
 
     async def sleep(delay):
         sleeps.append(delay)
+
+    monkeypatch.setattr(router, "once", once)
+    monkeypatch.setattr("server.asyncio.sleep", sleep)
+    try:
+        assert await router.analyze(synthetic_request(), b"jpeg") == "recovered"
+        assert len(calls) == 3 and sleeps == [0.25, 0.5]
+
+        async def slow(payload, jpeg):
+            await real_sleep(1)
+
+        monkeypatch.setattr(router, "once", slow)
+        with pytest.raises(BridgeFault) as failure:
+            await router.analyze(synthetic_request(), b"jpeg")
+        assert failure.value.code == ErrorCode.UPSTREAM_TIMEOUT
+    finally:
+        await router.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "ollama"])
+async def test_provider_wire_and_token_limit(tmp_path, provider):
+    cfg = Settings(
+        SECRET, provider, "vision-test", "test-key", "https://provider.test/v1", str(tmp_path / "nonce")
+    )
+    router = VisionRouter(cfg)
+    await router.http.aclose()
+
+    def handler(request):
+        values = json.loads(request.content)
+        assert values["model"] == "vision-test"
+        if provider == "openai":
+            assert values["messages"][0]["content"][1]["image_url"]["url"].startswith(
+                "data:image/jpeg;base64,"
+            )
+            return httpx.Response(
+                200, json={"choices": [{"message": {"content": "partial"}, "finish_reason": "length"}]}
+            )
+        assert values["messages"][0]["images"] and values["stream"] is False
+        return httpx.Response(200, json={"message": {"content": "partial"}, "done_reason": "length"})
+
+    router.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(BridgeFault) as fault:
+            await router.once(synthetic_request(), b"jpeg")
+        assert fault.value.code == ErrorCode.TOKEN_LIMIT_EXCEEDED
+    finally:
+        await router.close()
+
+
+def test_url_and_secret_validation():
+    for url in ("http://example.com", "https://user:pw@example.com", "https://example.com?a=1"):
+        with pytest.raises(ValueError):
+            bridge.validate_url(url)
+    assert bridge.validate_url("http://127.0.0.1:8765", allow_loopback=True)
+    with pytest.raises(ValueError):
+        bridge.secret_bytes("weak")
+    assert (
+        hashlib.sha256(b"").hexdigest() == signed_headers(SECRET, "GET", "/health")["X-Agent-Content-SHA256"]
+    )
