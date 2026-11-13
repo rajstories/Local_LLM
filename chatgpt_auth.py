@@ -44,3 +44,42 @@ TERMINAL_REFRESH_ERRORS = {
 
 
 class AuthError(Exception):
+    """Messages are fixed diagnostics, never raw provider bodies or credentials."""
+
+    def __init__(self, message: str, *, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def read_private(path: Path) -> dict:
+    # Refuse symlinks, permissive permissions, and files owned by another user.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise AuthError("ChatGPT credentials must be an owner-only regular file (chmod 600).")
+        content = source.read(MAX_JSON + 1)
+    if len(content) > MAX_JSON:
+        raise AuthError("ChatGPT credential file is too large.")
+    data = json.loads(content)
+    if not isinstance(data, dict):
+        raise AuthError("Invalid ChatGPT credential record.")
+    return data
+
+
+def save_private(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, temporary = tempfile.mkstemp(prefix=".chatgpt-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as target:
+            json.dump(data, target)
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+async def request_json(
+    client: httpx.AsyncClient, method: str, url: str, *, max_bytes: int = MAX_JSON, **kwargs
+) -> tuple[int, dict]:
