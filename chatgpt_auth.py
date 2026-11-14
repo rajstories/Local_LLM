@@ -251,3 +251,42 @@ async def sign_in(path: Path) -> None:
         read_private(host_path)
         if host_path.exists()
         else {"ext_agent_host_id": "urn:uuid:" + str(uuid.uuid4())}
+    )
+    save_private(host_path, host)
+    state, nonce, verifier = (secrets.token_urlsafe(32) for _ in range(3))
+    callback_result: list[str] = []
+
+    class Callback(BaseHTTPRequestHandler):
+        def setup(self):
+            self.request.settimeout(3)
+            super().setup()
+
+        def log_message(self, format, *args):
+            return  # Authorization codes must never enter an HTTP access log.
+
+        def do_GET(self):
+            try:
+                validate_callback(self.path, state, record.get("client_id"))
+                callback_result.append(self.path)
+                message = b"Sign-in received. You can close this tab and return to Screen Agent."
+                status = 200
+            except AuthError:
+                # Reject stray requests without ending the real pending attempt.
+                params = parse_qs(urlsplit(self.path).query)
+                if hmac.compare_digest(params.get("state", [""])[0], state) and "error" in params:
+                    callback_result.append(self.path)
+                message, status = b"Sign-in callback rejected. Return to Screen Agent.", 400
+            self.send_response(status)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(message)))
+            self.end_headers()
+            self.wfile.write(message)
+
+    with HTTPServer(("127.0.0.1", 0), Callback) as listener:
+        listener.timeout = 0.5
+        redirect = f"http://127.0.0.1:{listener.server_port}/auth/callback"
+        params = {
+            "client_id": record.get("client_id", "dynamic_agent_client"),
+            "ext_agent_host_id": host["ext_agent_host_id"],
+            "response_type": "code",
