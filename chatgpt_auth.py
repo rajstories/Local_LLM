@@ -200,3 +200,54 @@ class TokenStore:
         self.path = path
         self.lock = asyncio.Lock()
 
+    async def access_token(self, client: httpx.AsyncClient) -> str:
+        async with self.lock:
+            # A second process must not race a rotating refresh token. Nonblocking
+            # flock avoids blocking the event loop while another owner refreshes.
+            fd = os.open(str(self.path) + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise AuthError("ChatGPT session refresh is busy; try again.", retryable=True) from None
+                record = read_private(self.path)
+                require_plan(record)
+                if not record.get("access_token") or not record.get("refresh_token"):
+                    raise AuthError("Sign in with ChatGPT to reconnect Screen Agent.")
+                if record.get("expires_at", 0) > time.time() + 60:
+                    return record["access_token"]
+                status, data = await request_json(
+                    client,
+                    "POST",
+                    TOKEN_URL,
+                    data={
+                        "grant_type": "refresh_token",
+                        "client_id": record["client_id"],
+                        "refresh_token": record["refresh_token"],
+                        "resource": RESOURCE,
+                    },
+                )
+                if status != 200:
+                    if data.get("error") in TERMINAL_REFRESH_ERRORS:
+                        for key in ("access_token", "refresh_token", "id_token"):
+                            record.pop(key, None)
+                        save_private(self.path, record)
+                        raise AuthError("ChatGPT session expired or was revoked. Sign in again.")
+                    raise AuthError("ChatGPT session refresh failed.", retryable=status >= 500)
+                updated = token_record(record, data)
+                save_private(self.path, updated)
+                require_plan(updated)
+                return updated["access_token"]
+            except FileNotFoundError:
+                raise AuthError("Sign in with ChatGPT before using Screen Agent.") from None
+            finally:
+                os.close(fd)
+
+
+async def sign_in(path: Path) -> None:
+    record = read_private(path) if path.exists() else {}
+    host_path = path.with_suffix(".host.json")
+    host = (
+        read_private(host_path)
+        if host_path.exists()
+        else {"ext_agent_host_id": "urn:uuid:" + str(uuid.uuid4())}
