@@ -83,3 +83,38 @@ def save_private(path: Path, data: dict) -> None:
 async def request_json(
     client: httpx.AsyncClient, method: str, url: str, *, max_bytes: int = MAX_JSON, **kwargs
 ) -> tuple[int, dict]:
+    """Capped, bounded transport; no response bodies appear in diagnostics."""
+    async with asyncio.timeout(25):
+        for attempt in range(3):
+            try:
+                async with asyncio.timeout(7):
+                    async with client.stream(method, url, **kwargs) as response:
+                        body = bytearray()
+                        try:
+                            async for chunk in response.aiter_bytes():
+                                body.extend(chunk)
+                                if len(body) > max_bytes:
+                                    raise AuthError("OpenAI returned an oversized authentication response.")
+                            data = json.loads(body) if body else {}
+                        finally:
+                            body.clear()
+                        if not isinstance(data, dict):
+                            raise AuthError("OpenAI returned an invalid authentication response.")
+                        if response.status_code < 500 or attempt == 2:
+                            return response.status_code, data
+            except (TimeoutError, httpx.TransportError):
+                if attempt == 2:
+                    raise AuthError("Cannot reach OpenAI. Retry sign-in later.", retryable=True) from None
+            except ValueError:
+                raise AuthError("OpenAI returned an invalid authentication response.") from None
+            await asyncio.sleep(0.25 * 2**attempt)
+    raise AuthError("OpenAI authentication deadline exceeded.", retryable=True)
+
+
+def token_record(old: dict, response: dict) -> dict:
+    if (
+        not isinstance(response.get("access_token"), str)
+        or not response["access_token"]
+        or not isinstance(response.get("refresh_token"), str)
+        or not response["refresh_token"]
+        or str(response.get("token_type", "")).lower() != "bearer"
