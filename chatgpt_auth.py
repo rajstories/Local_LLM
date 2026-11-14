@@ -154,3 +154,49 @@ def validate_callback(url: str, state: str, previous_client: str | None) -> tupl
     if parsed.path != "/auth/callback" or any(len(v) != 1 for v in params.values()):
         raise AuthError("Invalid sign-in callback.")
     received_state = params.get("state", [""])[0]
+    if not hmac.compare_digest(received_state, state):
+        raise AuthError("Sign-in state did not match. Start sign-in again.")
+    if "error" in params:
+        raise AuthError("ChatGPT sign-in was declined or failed.")
+    client_id = params.get("client_id", [previous_client])[0]
+    if not client_id or not client_id.startswith("oaiapp_"):
+        raise AuthError("OpenAI did not issue an application registration.")
+    if previous_client and client_id != previous_client:
+        raise AuthError("OpenAI returned a different application registration.")
+    code = params.get("code", [""])[0]
+    if not code or len(code) > 8192:
+        raise AuthError("OpenAI did not return a valid sign-in code.")
+    return client_id, code
+
+
+async def validate_identity(client, encoded: str, client_id: str, nonce: str) -> dict:
+    status, keys = await request_json(client, "GET", ISSUER + "/.well-known/jwks.json")
+    if status != 200:
+        raise AuthError("Could not verify OpenAI's sign-in signature.", retryable=status >= 500)
+    try:
+        header = jwt.get_unverified_header(encoded)
+        if header.get("alg") != "RS256":
+            raise ValueError("Unsupported algorithm")
+        key = next(k for k in keys["keys"] if k.get("kid") == header.get("kid"))
+        claims = jwt.decode(
+            encoded,
+            jwt.PyJWK.from_dict(key).key,
+            algorithms=["RS256"],
+            issuer=ISSUER,
+            audience=client_id,
+            options={"require": ["exp", "iss", "aud", "sub", "nonce"]},
+        )
+        if not isinstance(claims["sub"], str) or not claims["sub"]:
+            raise ValueError("Missing identity")
+        if not hmac.compare_digest(claims["nonce"], nonce):
+            raise ValueError("Nonce mismatch")
+        return claims
+    except (jwt.PyJWTError, ValueError, TypeError, KeyError, StopIteration):
+        raise AuthError("OpenAI sign-in identity verification failed.") from None
+
+
+class TokenStore:
+    def __init__(self, path: Path):
+        self.path = path
+        self.lock = asyncio.Lock()
+
