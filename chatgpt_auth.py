@@ -290,3 +290,42 @@ async def sign_in(path: Path) -> None:
             "client_id": record.get("client_id", "dynamic_agent_client"),
             "ext_agent_host_id": host["ext_agent_host_id"],
             "response_type": "code",
+            "redirect_uri": redirect,
+            "scope": SCOPES,
+            "resource": RESOURCE,
+            "state": state,
+            "nonce": nonce,
+            "code_challenge_method": "S256",
+            "code_challenge": base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            .rstrip(b"=")
+            .decode(),
+        }
+        if record.get("client_id"):
+            if record.get("id_token"):
+                params["id_token_hint"] = record["id_token"]
+        else:
+            params["agent_name_hint"] = "Screen Agent"
+        print("Opening OpenAI sign-in. Approve Screen Agent using your ChatGPT account.", flush=True)
+        print(
+            "This uses your ChatGPT plan allowance. Screenshots are sent only when you press the hotkey.",
+            flush=True,
+        )
+        if not webbrowser.open(ISSUER + "/api/accounts/authorize?" + urlencode(params)):
+            raise AuthError("Could not open your browser. Run sign-in from a desktop session.")
+        deadline = time.monotonic() + 600
+        while not callback_result and time.monotonic() < deadline:
+            await asyncio.to_thread(listener.handle_request)
+        if not callback_result:
+            raise AuthError("Sign-in timed out. Run sign-in again.")
+    client_id, code = validate_callback(callback_result[0], state, record.get("client_id"))
+    # Retain an issued registration even if the one-use code exchange fails.
+    save_private(path, {**record, "client_id": client_id, **host})
+    async with httpx.AsyncClient(timeout=7, trust_env=False, follow_redirects=False) as client:
+        status, tokens = await request_json(
+            client,
+            "POST",
+            TOKEN_URL,
+            data={
+                "grant_type": "authorization_code",
+                "client_id": client_id,
+                "code": code,
