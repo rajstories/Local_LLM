@@ -118,3 +118,39 @@ def token_record(old: dict, response: dict) -> dict:
         or not isinstance(response.get("refresh_token"), str)
         or not response["refresh_token"]
         or str(response.get("token_type", "")).lower() != "bearer"
+    ):
+        raise AuthError("OpenAI did not return a renewable bearer session.")
+    lifetime = response.get("expires_in")
+    if not isinstance(lifetime, (int, float)) or not 0 < lifetime <= 86400:
+        raise AuthError("OpenAI returned an invalid token expiry.")
+    scopes = response.get("scope")
+    if scopes is None:
+        granted = old.get("scopes", [])
+    elif isinstance(scopes, str):
+        granted = scopes.split()
+    else:
+        raise AuthError("OpenAI returned invalid permissions.")
+    result = {
+        **old,
+        "access_token": response["access_token"],
+        "refresh_token": response["refresh_token"],
+        "token_type": "Bearer",
+        "scopes": granted,
+        "expires_at": time.time() + lifetime,
+    }
+    if response.get("id_token"):
+        result["id_token"] = response["id_token"]
+    return result
+
+
+def require_plan(record: dict) -> None:
+    if PLAN_SCOPE not in record.get("scopes", []):
+        raise AuthError("ChatGPT plan use is not enabled. Sign in and allow plan usage.")
+
+
+def validate_callback(url: str, state: str, previous_client: str | None) -> tuple[str, str]:
+    parsed = urlsplit(url)
+    params = parse_qs(parsed.query)
+    if parsed.path != "/auth/callback" or any(len(v) != 1 for v in params.values()):
+        raise AuthError("Invalid sign-in callback.")
+    received_state = params.get("state", [""])[0]
