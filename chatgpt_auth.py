@@ -329,3 +329,62 @@ async def sign_in(path: Path) -> None:
                 "grant_type": "authorization_code",
                 "client_id": client_id,
                 "code": code,
+                "code_verifier": verifier,
+                "redirect_uri": redirect,
+                "resource": RESOURCE,
+            },
+        )
+        if status != 200:
+            raise AuthError("OpenAI code exchange failed. Run sign-in again.")
+        claims = await validate_identity(client, tokens.get("id_token", ""), client_id, nonce)
+        if record.get("subject") and record["subject"] != claims["sub"]:
+            raise AuthError("The signed-in account differs from this saved registration.")
+        updated = token_record(
+            {
+                **record,
+                **host,
+                "client_id": client_id,
+                "subject": claims["sub"],
+                "issuer": ISSUER,
+                "email": claims.get("email", ""),
+            },
+            tokens,
+        )
+        save_private(path, updated)
+        require_plan(updated)
+        print("ChatGPT sign-in saved securely. Ready to choose a model and test inference.", flush=True)
+
+
+async def models(path: Path) -> None:
+    async with httpx.AsyncClient(timeout=7, trust_env=False, follow_redirects=False) as client:
+        token = await TokenStore(path).access_token(client)
+        status, data = await request_json(
+            client,
+            "GET",
+            RESOURCE + "/models",
+            max_bytes=4_000_000,
+            headers={"Authorization": "Bearer " + token},
+        )
+        if status != 200:
+            raise AuthError(f"ChatGPT model discovery returned HTTP {status}.")
+        for model in data.get("models", []):
+            if model.get("visibility") == "list":
+                print(json.dumps({k: model.get(k) for k in ("slug", "display_name", "input_modalities")}))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["login", "models"])
+    parser.add_argument("--credentials", type=Path, default=Path(".deployment/chatgpt.json"))
+    args = parser.parse_args()
+    try:
+        asyncio.run(sign_in(args.credentials) if args.command == "login" else models(args.credentials))
+        return 0
+    except (AuthError, OSError, ValueError, TimeoutError) as exc:
+        # OSError/JSON exceptions can contain paths; never include raw data.
+        print(str(exc) if isinstance(exc, AuthError) else f"ChatGPT setup failed ({type(exc).__name__}).")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
