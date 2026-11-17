@@ -69,3 +69,74 @@ async def test_id_token_signature_audience_nonce_and_expiry():
         assert (await validate_identity(client, token, "oaiapp_test", "nonce"))["sub"] == "user"
         for overrides in (
             {"aud": "other"},
+            {"nonce": "other"},
+            {"exp": time.time() - 60},
+            {"iss": "https://evil.test"},
+        ):
+            token = jwt.encode(
+                {**claims, **overrides}, private, algorithm="RS256", headers={"kid": "test-key"}
+            )
+            with pytest.raises(AuthError):
+                await validate_identity(client, token, "oaiapp_test", "nonce")
+        other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        token = jwt.encode(claims, other, algorithm="RS256", headers={"kid": "test-key"})
+        with pytest.raises(AuthError):
+            await validate_identity(client, token, "oaiapp_test", "nonce")
+
+
+def test_private_storage_rejects_permissions_and_symlink(tmp_path):
+    path = tmp_path / "credentials.json"
+    credentials(path)
+    assert path.stat().st_mode & 0o777 == 0o600
+    path.chmod(0o644)
+    with pytest.raises(AuthError):
+        read_private(path)
+    path.chmod(0o600)
+    alias = tmp_path / "link.json"
+    alias.symlink_to(path)
+    with pytest.raises(OSError):
+        read_private(alias)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_refresh_rotates_once_and_persists(tmp_path):
+    path = tmp_path / "credentials.json"
+    credentials(path, expires_at=0)
+    calls = []
+
+    async def handle(request):
+        calls.append(request)
+        assert (
+            b"client_id=oaiapp_test" in request.content and b"refresh_token=refresh-test" in request.content
+        )
+        await asyncio.sleep(0.01)
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "new-access",
+                "refresh_token": "new-refresh",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            },
+        )
+
+    store = TokenStore(path)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        tokens = await asyncio.gather(*(store.access_token(client) for _ in range(5)))
+    assert tokens == ["new-access"] * 5 and len(calls) == 1
+    assert read_private(path)["refresh_token"] == "new-refresh"
+
+
+@pytest.mark.asyncio
+async def test_missing_scope_never_calls_upstream_and_revocation_clears_tokens(tmp_path):
+    path = tmp_path / "credentials.json"
+    credentials(path, scopes=[])
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(400, json={"error": "invalid_grant"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        store = TokenStore(path)
+        with pytest.raises(AuthError, match="not enabled"):
