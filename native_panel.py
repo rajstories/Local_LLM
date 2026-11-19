@@ -48,3 +48,53 @@ class NativePanelHost:
             )
             if self.panel is None:
                 raise RuntimeError("Could not create the native HUD panel")
+            self.panel.typing_enabled = False
+            self.panel.setReleasedWhenClosed_(False)
+            self.panel.setTitle_("Xe labs Startup")
+            self.panel.setContentView_(self.view)
+            self.panel.setLevel_(AppKit.NSFloatingWindowLevel)
+            self.panel.setHidesOnDeactivate_(False)
+            self.panel.setBecomesKeyOnlyIfNeeded_(True)
+            self.panel.setOpaque_(False)
+            self.panel.setBackgroundColor_(AppKit.NSColor.clearColor())
+            self.panel.setAnimationBehavior_(AppKit.NSWindowAnimationBehaviorNone)
+            self.panel.setCollectionBehavior_(
+                AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+                | AppKit.NSWindowCollectionBehaviorMoveToActiveSpace
+            )
+            widget.hide()
+        except Exception:
+            if self.panel is not None:
+                self.panel.orderOut_(None)
+                self.panel.setContentView_(None)
+            widget.setParent(None, original_flags)
+            self.container.close()
+            raise
+
+    def present(self, x: int, y: int, width: int, height: int):
+        self.container.resize(width, height)
+        self.widget.setGeometry(0, 0, width, height)
+        # Qt uses a top-left origin; AppKit uses the primary display's bottom-left.
+        primary = AppKit.NSScreen.screens()[0].frame()
+        primary_top = primary.origin.y + primary.size.height
+        self.panel.setFrame_display_(AppKit.NSMakeRect(x, primary_top - y - height, width, height), False)
+        self.widget.show()
+        # QWidget.show() reparents its native view back into the Qt container.
+        # Reattach it on every presentation, including reopening after Hide.
+        if self.view.window() != self.panel:
+            self.panel.setContentView_(None)
+            self.panel.setContentView_(self.view)
+        self.panel.orderFrontRegardless()
+
+    def hide(self):
+        self.panel.orderOut_(None)
+
+    def set_typing_enabled(self, enabled: bool):
+        self.panel.typing_enabled = enabled
+        if not enabled and self.panel.isKeyWindow():
+            self.panel.resignKeyWindow()
+
+    def request_keyboard_focus(self):
+        if self.panel.typing_enabled and self.panel.isVisible():
+            self.panel.makeKeyWindow()
+            self.panel.makeFirstResponder_(self.view)
