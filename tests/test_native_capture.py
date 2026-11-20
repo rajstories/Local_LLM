@@ -52,3 +52,58 @@ def test_capture_excludes_only_self_preserves_pixels_and_rejects_layout_drift(
 
         def initWithDisplay_excludingApplications_exceptingWindows_(self, chosen, apps, windows):
             assert chosen is display and apps == [own] and windows == []
+            filter_calls.append(True)
+            return self
+
+        def pointPixelScale(self):
+            return 2.0
+
+    class Config:
+        @classmethod
+        def alloc(cls):
+            return cls()
+
+        def init(self):
+            return self
+
+        def setWidth_(self, width):
+            settings["width"] = width
+
+        def setHeight_(self, height):
+            settings["height"] = height
+
+        def setShowsCursor_(self, enabled):
+            settings["cursor"] = enabled
+
+        def setCapturesAudio_(self, enabled):
+            settings["audio"] = enabled
+
+    monkeypatch.setitem(
+        sys.modules,
+        "ScreenCaptureKit",
+        SimpleNamespace(
+            SCShareableContent=SimpleNamespace(
+                getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_=lambda desktop, onscreen, done: (
+                    done(content, None)
+                )
+            ),
+            SCContentFilter=Filter,
+            SCStreamConfiguration=Config,
+            SCScreenshotManager=SimpleNamespace(
+                captureImageWithFilter_configuration_completionHandler_=lambda content_filter, config, done: (
+                    done(cgimage, None)
+                )
+            ),
+        ),
+    )
+    if wrong_display or missing_self:
+        with pytest.raises(ValueError):
+            capture_pixels((-10, 0, 10, 5))
+        assert not filter_calls
+    else:
+        raw, size = capture_pixels((-10, 0, 10, 5))
+        assert filter_calls == [True]
+        assert settings == {"width": 20, "height": 10, "cursor": False, "audio": False}
+        assert size == (20, 10)
+        with Image.frombytes("RGB", size, raw, "raw", "BGRX") as result:
+            assert result.getpixel((0, 0)) == (255, 0, 0)
