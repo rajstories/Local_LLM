@@ -121,3 +121,34 @@ def capture_request(geometry: tuple[int, int, int, int], prompt: str, mode: str 
 
     raw, size = capture_pixels(geometry)
     try:
+        if mode == "text":
+            text = extract_screen_text(raw, size)
+            return ScreenRequest(mode="chat", screen_text=text, prompt=prompt)
+        encoded, pixel_width, pixel_height = encode_capture(raw, size)
+        return ScreenRequest(image_base64=encoded, width=pixel_width, height=pixel_height, prompt=prompt)
+    finally:
+        del raw
+
+
+def capture_payload(geometry: tuple[int, int, int, int], prompt: str) -> tuple[bytearray, str]:
+    request = capture_request(geometry, prompt)
+    request_id = str(request.request_id)
+    body = bytearray(request.model_dump_json().encode("utf-8"))
+    del request
+    return body, request_id
+
+
+class WorkerSignals(QObject):
+    result = pyqtSignal(int, object)
+
+
+class CaptureWorker(QRunnable):
+    def __init__(
+        self,
+        generation: int,
+        geometry: tuple[int, int, int, int] | None,
+        url: str,
+        secret: bytes,
+        prompt: str,
+        mode: str = "image",
+        screen_text: str = "",
