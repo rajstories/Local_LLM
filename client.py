@@ -59,3 +59,65 @@ FKEY_CODES = {
 def encode_capture(raw: bytes | bytearray, size: tuple[int, int]) -> tuple[str, int, int]:
     """Use the actual captured pixel size, never multiply Qt geometry by a guessed DPR."""
     with Image.frombytes("RGB", size, raw, "raw", "BGRX") as original:
+        original.thumbnail((1600, 4096), Image.Resampling.LANCZOS)
+        if original.width * original.height > 4_000_000:
+            scale = (4_000_000 / (original.width * original.height)) ** 0.5
+            original.thumbnail(
+                (int(original.width * scale), int(original.height * scale)), Image.Resampling.LANCZOS
+            )
+        # Keep Q72; reduce dimensions further for high-entropy screens.
+        while True:
+            with io.BytesIO() as output:
+                original.save(output, format="JPEG", quality=72, optimize=True)
+                if output.tell() <= 160 * 1024:
+                    return (
+                        base64.b64encode(output.getvalue()).decode("ascii"),
+                        original.width,
+                        original.height,
+                    )
+            original.thumbnail(
+                (max(1, int(original.width * 0.8)), max(1, int(original.height * 0.8))),
+                Image.Resampling.LANCZOS,
+            )
+
+
+def extract_screen_text(raw: bytes | bytearray, size: tuple[int, int]) -> str:
+    """Apple Vision OCR stays on this Mac; its image is released before any upload."""
+    import objc
+    import Vision
+    from Foundation import NSData, NSDictionary
+
+    with objc.autorelease_pool():
+        with Image.frombytes("RGB", size, raw, "raw", "BGRX") as image, io.BytesIO() as output:
+            image.save(output, format="PNG")
+            data = NSData.dataWithBytes_length_(output.getvalue(), output.tell())
+        request = Vision.VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelFast)
+        request.setUsesLanguageCorrection_(False)  # Preserve code identifiers.
+        handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(data, NSDictionary.dictionary())
+        deadline = threading.Timer(12, request.cancel)
+        deadline.daemon = True
+        deadline.start()
+        try:
+            success, error = handler.performRequests_error_([request], None)
+            if not success or error is not None:
+                raise ValueError("Local text recognition failed; try Image capture")
+            lines = []
+            for observation in request.results() or []:
+                candidates = observation.topCandidates_(1)
+                if candidates:
+                    lines.append(str(candidates[0].string()))
+            text = "\n".join(lines).strip()
+        finally:
+            deadline.cancel()
+            del handler, request, data
+    if not text:
+        raise ValueError("No screen text found. Try Image capture or type a question.")
+    return text if len(text) <= 12000 else text[:11960] + "\n[Remaining screen text omitted]"
+
+
+def capture_request(geometry: tuple[int, int, int, int], prompt: str, mode: str = "image") -> ScreenRequest:
+    from native_capture import capture_pixels
+
+    raw, size = capture_pixels(geometry)
+    try:
