@@ -152,3 +152,50 @@ class CaptureWorker(QRunnable):
         prompt: str,
         mode: str = "image",
         screen_text: str = "",
+        history: list[ChatTurn] | None = None,
+    ):
+        super().__init__()
+        self.generation, self.geometry, self.url, self.secret, self.prompt = (
+            generation,
+            geometry,
+            url,
+            secret,
+            prompt,
+        )
+        self.mode, self.screen_text, self.history = mode, screen_text, list(history or [])
+        self.signals = WorkerSignals()
+
+    def run(self):
+        body = None
+        try:
+            request = (
+                capture_request(self.geometry, self.prompt, self.mode)
+                if self.geometry is not None
+                else ScreenRequest(
+                    mode="chat", prompt=self.prompt, screen_text=self.screen_text, history=self.history
+                )
+            )
+            self.screen_text = request.screen_text
+            request_id = str(request.request_id)
+            body = bytearray(request.model_dump_json(exclude_none=True).encode("utf-8"))
+            del request
+            status, data, elapsed = asyncio.run(send_signed(self.url, self.secret, "/v1/screen", body))
+            try:
+                response = ScreenResponse.model_validate_json(data)
+            except ValueError:
+                response = ScreenResponse(
+                    ok=False,
+                    error=ErrorCode.NETWORK_ERROR,
+                    message=f"Bridge returned HTTP {status}; check TLS proxy and service health.",
+                )
+            if response.request_id is not None and str(response.request_id) != request_id:
+                raise ValueError("Response request ID mismatch")
+            if response.ok and status != 200:
+                raise ValueError("Response status mismatch")
+            response.elapsed_ms = elapsed
+        except (TimeoutError, httpx.TimeoutException):
+            response = ScreenResponse(
+                ok=False,
+                error=ErrorCode.UPSTREAM_TIMEOUT,
+                message="Request timed out. Retry your question or choose a new capture.",
+                retryable=True,
