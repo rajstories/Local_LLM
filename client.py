@@ -199,3 +199,41 @@ class CaptureWorker(QRunnable):
                 error=ErrorCode.UPSTREAM_TIMEOUT,
                 message="Request timed out. Retry your question or choose a new capture.",
                 retryable=True,
+            )
+        except httpx.TransportError:
+            response = ScreenResponse(
+                ok=False,
+                error=ErrorCode.NETWORK_ERROR,
+                message="Connection failed. Check the network and server certificate.",
+                retryable=True,
+            )
+        except ValueError:
+            response = ScreenResponse(
+                ok=False,
+                error=ErrorCode.INVALID_REQUEST,
+                message="Could not read screen text or validate the reply. Try Image capture or type a question.",
+            )
+        except Exception as exc:
+            LOG.error("Capture worker failed: %s", type(exc).__name__)
+            response = ScreenResponse(
+                ok=False,
+                error=ErrorCode.INTERNAL_ERROR,
+                message="Capture failed. Check Screen Recording permission and monitor layout.",
+            )
+        finally:
+            if body is not None:
+                body.clear()
+        self.history.clear()
+        self.signals.result.emit(self.generation, (response, self.screen_text))
+        self.screen_text = ""
+
+
+def request_window_capture_exclusion(widget: QWidget) -> bool:
+    """Request the legacy flag on this window only; never treat it as a capture guarantee."""
+    if (
+        sys.platform != "darwin"
+        or QApplication.platformName() != "cocoa"
+        or os.getenv("AGENT_CAPTURE_EXCLUSION", "1") == "0"
+    ):
+        return False
+    try:
