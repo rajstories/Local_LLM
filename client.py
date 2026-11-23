@@ -237,3 +237,34 @@ def request_window_capture_exclusion(widget: QWidget) -> bool:
     ):
         return False
     try:
+        import ctypes
+
+        import AppKit
+        import objc
+
+        # On Cocoa, Qt's WId is an NSView*, not an NSWindow*.
+        view = objc.objc_object(c_void_p=ctypes.c_void_p(int(widget.winId())))
+        window = view.window()
+        if window is None:
+            return False
+        window.setSharingType_(AppKit.NSWindowSharingNone)
+        return window.sharingType() == AppKit.NSWindowSharingNone
+    except Exception as exc:
+        # Optional compatibility hint: unsupported native APIs must not stop the HUD.
+        LOG.debug("Window capture-exclusion request unavailable: %s", type(exc).__name__)
+        return False
+
+
+class HUD(QWidget):
+    interacted = pyqtSignal()
+    capture_selected = pyqtSignal(str)
+    submitted = pyqtSignal()
+    reset_requested = pyqtSignal()
+
+    def __init__(self):
+        super().__init__(
+            None,
+            Qt.WindowType.Tool
+            | Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.WindowDoesNotAcceptFocus,
