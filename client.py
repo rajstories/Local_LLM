@@ -369,3 +369,73 @@ class HUD(QWidget):
         height = min(440, max(100, area.height() - 32))
         x, y = area.right() - width - 16, area.bottom() - height - 16
         self.text.setPlainText(text)
+        if self.native_panel is not None:
+            self.native_panel.present(x, y, width, height)
+            request_window_capture_exclusion(self)
+        else:
+            self.resize(width, height)
+            self.move(x, y)
+            self.show()
+        scrollbar = self.text.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
+    def hide(self):
+        if self.native_panel is not None:
+            self.native_panel.hide()
+        super().hide()
+
+    def closeEvent(self, event):
+        if self.native_panel is not None:
+            self.native_panel.hide()
+        super().closeEvent(event)
+
+    def set_busy(self, busy: bool):
+        self.busy = busy
+        for widget in (self.capture_text, self.capture_image, self.new_chat):
+            widget.setEnabled(not busy)
+        self.send.setEnabled(not busy and self.typing_enabled)
+
+    def set_typing_enabled(self, enabled: bool):
+        if enabled == self.typing_enabled:
+            return
+        self.typing_enabled = enabled
+        self.typing.setChecked(enabled)
+        visible = self.isVisible()
+        geometry = self.geometry()
+        if self.native_panel is not None:
+            self.native_panel.set_typing_enabled(enabled)
+        else:
+            # Changing top-level flags hides the fallback widget; restore it below.
+            self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, not enabled)
+            self.setGeometry(geometry)
+        self.input.setEnabled(enabled)
+        self.input.setFocusPolicy(Qt.FocusPolicy.ClickFocus if enabled else Qt.FocusPolicy.NoFocus)
+        self.send.setEnabled(enabled and not self.busy)
+        self.typing.setText("Stop typing" if enabled else "Enable typing (takes focus)")
+        if visible:
+            if self.native_panel is None:
+                self.show()
+            if enabled:
+                # This is the only explicit focus request, following the user's click.
+                if self.native_panel is not None:
+                    self.native_panel.request_keyboard_focus()
+                else:
+                    self.activateWindow()
+                self.input.setFocus(Qt.FocusReason.OtherFocusReason)
+
+
+class HotkeyBridge(QObject):
+    trigger = pyqtSignal()
+    dismiss = pyqtSignal()
+
+    def __init__(self, hotkey: str, hud_visible: threading.Event):
+        super().__init__()
+        import Quartz
+
+        from hotkey_listener import make_listener
+
+        parts = [part.strip().lower().strip("<>") for part in hotkey.split("+")]
+        key = parts[-1]
+        modifiers = {
+            "ctrl": Quartz.kCGEventFlagMaskControl,
+            "alt": Quartz.kCGEventFlagMaskAlternate,
