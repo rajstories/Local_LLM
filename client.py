@@ -323,3 +323,49 @@ class HUD(QWidget):
         controls.addWidget(self.hide_button)
         composer = QHBoxLayout()
         composer.addWidget(self.input)
+        composer.addWidget(self.send)
+        layout.addWidget(self.title)
+        layout.addLayout(choices)
+        layout.addWidget(self.status)
+        layout.addWidget(self.text)
+        layout.addWidget(self.focus_note)
+        layout.addLayout(controls)
+        layout.addLayout(composer)
+        self.setStyleSheet(
+            "QWidget { color: #f2f4f8; background: rgba(22, 26, 35, 225); border-radius: 12px; }"
+            "QLabel { padding: 9px; font-weight: bold; }"
+            "QTextEdit { padding: 10px; border: none; font-size: 14px; }"
+            "QLineEdit { padding: 10px; background: #252d3b; border: 1px solid #536079; }"
+            "QPushButton { padding: 9px; background: #35445f; }"
+            "QPushButton:disabled { color: #8892a0; background: #202632; }"
+        )
+        if sys.platform == "darwin" and QApplication.platformName() == "cocoa":
+            from native_panel import NativePanelHost
+
+            self.native_panel = NativePanelHost(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() in (
+            QEvent.Type.Wheel,
+            QEvent.Type.MouseMove,
+            QEvent.Type.MouseButtonPress,
+            QEvent.Type.KeyPress,
+            QEvent.Type.FocusIn,
+            QEvent.Type.FocusOut,
+        ):
+            self.interacted.emit()
+        return super().eventFilter(watched, event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        # Reapply on reopening, without changing focus, mouse input, or window level.
+        request_window_capture_exclusion(self)
+
+    def present(self, text: str, screen):
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        width = min(500, max(160, area.width() - 32))
+        height = min(440, max(100, area.height() - 32))
+        x, y = area.right() - width - 16, area.bottom() - height - 16
+        self.text.setPlainText(text)
