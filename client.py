@@ -439,3 +439,41 @@ class HotkeyBridge(QObject):
         modifiers = {
             "ctrl": Quartz.kCGEventFlagMaskControl,
             "alt": Quartz.kCGEventFlagMaskAlternate,
+            "shift": Quartz.kCGEventFlagMaskShift,
+            "cmd": Quartz.kCGEventFlagMaskCommand,
+        }
+        if key not in FKEY_CODES or any(part not in modifiers for part in parts[:-1]):
+            raise ValueError("AGENT_HOTKEY must be F1..F20, optionally prefixed with ctrl+alt+shift+cmd")
+        self.code, self.flags = FKEY_CODES[key], 0
+        for part in parts[:-1]:
+            self.flags |= modifiers[part]
+        self.modifier_mask = sum(modifiers.values())
+        self.visible, self.held = hud_visible, set()
+        self.listener = make_listener(self.intercept, self.held.clear)
+
+    def intercept(self, event_type, event):
+        import Quartz
+
+        if event_type in (Quartz.kCGEventKeyDown, Quartz.kCGEventKeyUp):
+            code = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
+            down = event_type == Quartz.kCGEventKeyDown
+        else:
+            import AppKit
+
+            if event_type != AppKit.NSSystemDefined or self.code != FKEY_CODES["f8"]:
+                return event
+            media = AppKit.NSEvent.eventWithCGEvent_(event)
+            # F8 can arrive as Play/Pause when the keyboard uses media keys.
+            # Decode the same subtype/key/state layout used by pynput's Darwin backend.
+            if media is None or media.subtype() != 8:
+                return event
+            data = media.data1()
+            state = (data >> 8) & 0xFF
+            if (data >> 16) & 0xFFFF != 16 or state not in (0x0A, 0x0B):
+                return event
+            code, down = self.code, state == 0x0A
+        flags = Quartz.CGEventGetFlags(event) & self.modifier_mask
+        matches = code == self.code and flags == self.flags
+        escape = code == 53 and self.visible.is_set()
+        if code in self.held or (down and (matches or escape)):
+            if down and code not in self.held:
