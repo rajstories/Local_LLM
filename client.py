@@ -477,3 +477,34 @@ class HotkeyBridge(QObject):
         escape = code == 53 and self.visible.is_set()
         if code in self.held or (down and (matches or escape)):
             if down and code not in self.held:
+                self.held.add(code)
+                if escape:
+                    self.dismiss.emit()
+                else:
+                    LOG.info("Configured hotkey received")
+                    self.trigger.emit()
+            elif not down:
+                self.held.discard(code)
+            return None  # consume only our hotkey / active-HUD Escape, including repeats
+        return event
+
+
+class Controller(QObject):
+    def __init__(
+        self,
+        app: QApplication,
+        url: str,
+        secret: bytes,
+        prompt: str,
+        hotkey: str,
+        hotkeys_enabled: bool = True,
+    ):
+        super().__init__()
+        self.app, self.url, self.secret, self.prompt = app, url, secret, prompt
+        self.hud = HUD()
+        self.visible = threading.Event()
+        self.busy, self.generation, self.dismissed = False, 0, False
+        self.pool = QThreadPool(self)
+        self.pool.setMaxThreadCount(1)
+        self.worker = None
+        self.keys = HotkeyBridge(hotkey, self.visible)
