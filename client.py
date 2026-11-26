@@ -617,3 +617,49 @@ class Controller(QObject):
         self.worker = worker
         self.pool.start(worker)
 
+    def completed(self, generation: int, result):
+        response, screen_text = result
+        mode = self.worker.mode if self.worker else "chat"
+        self.busy = False
+        self.worker = None
+        self.hud.set_busy(False)
+        if generation != self.generation:
+            return
+        self.screen_text = screen_text
+        if response.ok:
+            self.history.extend(
+                [
+                    ChatTurn(role="user", content=self.pending_prompt),
+                    ChatTurn(role="assistant", content=response.text[:20000]),
+                ]
+            )
+            # Preserve complete question/answer pairs within the wire context budget.
+            while len(self.history) > 6 or sum(len(turn.content) for turn in self.history) > 24000:
+                del self.history[:2]
+            self.transcript = "\n\n".join(
+                ("You: " if turn.role == "user" else "Luna: ") + turn.content for turn in self.history
+            )
+            if mode == "text":
+                self.hud.status.setText("Text captured locally. Chat below; no image was uploaded.")
+            elif mode == "image":
+                self.hud.status.setText(
+                    "Image analyzed. Follow-ups use this answer; capture again for more detail."
+                )
+            else:
+                self.hud.status.setText("Reply ready. Follow-ups send text only.")
+            if not self.dismissed:
+                self.show_text(self.transcript)
+        else:
+            self.hud.status.setText(f"{response.error}: {response.message}")
+            if not self.hud.input.text():
+                self.hud.input.setText(self.pending_prompt)
+            if not self.dismissed:
+                self.show_text(self.transcript or "Try again, type a question, or choose another capture.")
+        self.pending_prompt = ""
+
+    def dismiss(self):
+        self.dismissed = True
+        if self.busy and self.worker is None:
+            # Invalidate the queued capture even if the user immediately reopens.
+            self.generation += 1
+            self.busy = False
