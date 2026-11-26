@@ -563,3 +563,57 @@ class Controller(QObject):
             self.hud.status.setText(
                 "Screen Recording access is unavailable. Enable it for this app and restart before capturing."
             )
+            return
+        screen = self.capture_screen
+        if screen not in self.app.screens():
+            screen = self.target_screen()
+        if screen is None:
+            return
+        self.history.clear()
+        self.screen_text = self.transcript = ""
+        self.begin_request(self.hud.input.text().strip() or self.prompt)
+        self.hud.status.setText("Reading screen text locally…" if mode == "text" else "Sending screenshot…")
+        self.show_text("Reading screen text…" if mode == "text" else "Capturing image…")
+        rect = screen.geometry()
+        geometry = rect.x(), rect.y(), rect.width(), rect.height()
+        generation = self.generation
+        # Native capture excludes our windows; the HUD stays visible throughout.
+        self.dispatch(geometry, mode, generation)
+
+    def begin_request(self, prompt: str):
+        self.busy, self.dismissed = True, False
+        self.generation += 1
+        self.pending_prompt = prompt
+        self.hud.input.clear()
+        self.hud.set_busy(True)
+        self.visible.set()
+
+    def submit(self):
+        prompt = self.hud.input.text().strip()
+        if self.busy or not prompt:
+            return
+        self.begin_request(prompt)
+        self.hud.status.setText("Luna is replying… No new screenshot is sent.")
+        self.dispatch(None, "chat", self.generation)
+
+    def dispatch(self, geometry, mode, generation):
+        if generation != self.generation:
+            return
+        if self.dismissed:
+            self.busy = False
+            self.hud.set_busy(False)
+            return
+        worker = CaptureWorker(
+            generation,
+            geometry,
+            self.url,
+            self.secret,
+            self.pending_prompt,
+            mode,
+            self.screen_text,
+            self.history,
+        )
+        worker.signals.result.connect(self.completed)
+        self.worker = worker
+        self.pool.start(worker)
+
