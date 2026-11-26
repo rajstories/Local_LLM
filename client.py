@@ -508,3 +508,58 @@ class Controller(QObject):
         self.pool.setMaxThreadCount(1)
         self.worker = None
         self.keys = HotkeyBridge(hotkey, self.visible)
+        self.keys.trigger.connect(self.open_chat)
+        self.keys.dismiss.connect(self.dismiss)
+        self.hud.capture_selected.connect(self.capture)
+        self.hud.submitted.connect(self.submit)
+        self.hud.reset_requested.connect(self.new_chat)
+        self.hud.hide_button.clicked.connect(self.dismiss)
+        self.history: list[ChatTurn] = []
+        self.screen_text = ""
+        self.transcript = ""
+        self.pending_prompt = ""
+        self.capture_screen = None
+        self.listener_watch = QTimer(self)
+        self.listener_watch.setInterval(5000)
+        self.listener_watch.timeout.connect(self.check_listener)
+        if hotkeys_enabled:
+            self.keys.listener.start()
+            self.listener_watch.start()
+        else:
+            self.hud.status.setText(
+                "Shortcut access is unavailable. Enable Accessibility for this app, then restart it. You can still type to chat."
+            )
+        app.aboutToQuit.connect(self.shutdown)
+
+    def target_screen(self):
+        return self.app.screenAt(QCursor.pos()) or self.app.primaryScreen()
+
+    def show_text(self, text: str):
+        self.hud.present(text, self.target_screen())
+        self.visible.set()
+
+    def open_chat(self):
+        LOG.info("Opening assistant window")
+        if not self.hud.isVisible():
+            self.capture_screen = self.target_screen()
+        self.dismissed = False
+        self.show_text(self.transcript or "Choose Capture Text or Capture Image, or enable typing to chat.")
+
+    def new_chat(self):
+        if self.busy:
+            return
+        self.history.clear()
+        self.screen_text = self.transcript = ""
+        self.hud.input.clear()
+        self.hud.status.setText("Choose a capture, or enable typing to chat.")
+        self.open_chat()
+
+    def capture(self, mode: str):
+        if self.busy or mode not in {"text", "image"}:
+            return
+        import Quartz
+
+        if not Quartz.CGPreflightScreenCaptureAccess():
+            self.hud.status.setText(
+                "Screen Recording access is unavailable. Enable it for this app and restart before capturing."
+            )
