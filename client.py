@@ -702,3 +702,73 @@ def poll_open_request(path, open_window):
         return False
     open_window()
     return True
+
+
+def main() -> int:
+    if sys.platform != "darwin":
+        raise SystemExit("This client requires macOS")
+    import AppKit
+
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    log_path = CONFIG_DIR / "client.log"
+    from logging.handlers import RotatingFileHandler
+
+    handler = RotatingFileHandler(log_path, maxBytes=256 * 1024, backupCount=2)
+    os.chmod(log_path, 0o600)
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=[handler]
+    )
+    # Prevent two login/app launches from registering competing hotkey taps.
+    with (CONFIG_DIR / "client.lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if "--show" in sys.argv:
+                (CONFIG_DIR / "open-request").touch(mode=0o600)
+            return 0
+        try:
+            load_dotenv(os.getenv("AGENT_ENV_FILE", str(CONFIG_DIR / ".env")), override=False)
+            url = validate_url(os.environ["AGENT_URL"])
+            secret = secret_bytes(os.environ["AGENT_SECRET"])
+            import ApplicationServices
+
+            if not mac_permissions_granted():
+                LOG.error(
+                    "Grant Screen Recording and Accessibility to Xe labs Startup.app in System Settings, then relaunch"
+                )
+            # Qt otherwise activates itself at launch, even for a passive first window.
+            os.environ["QT_MAC_DISABLE_FOREGROUND_APPLICATION_TRANSFORM"] = "1"
+            AppKit.NSApplication.sharedApplication().setActivationPolicy_(
+                AppKit.NSApplicationActivationPolicyAccessory
+            )
+            app = QApplication(sys.argv)
+            app.setQuitOnLastWindowClosed(False)
+            app.setApplicationName("Xe labs Startup")
+            controller = Controller(
+                app,
+                url,
+                secret,
+                os.getenv("AGENT_PROMPT", ScreenRequest.model_fields["prompt"].default),
+                os.getenv("AGENT_HOTKEY", "cmd+f8"),
+                hotkeys_enabled=bool(ApplicationServices.AXIsProcessTrusted()),
+            )
+            # Retain controller for the entire Qt event loop lifetime.
+            app.controller = controller
+            request_watch = QTimer(app)
+            request_watch.setInterval(250)
+            request_watch.timeout.connect(
+                lambda: poll_open_request(CONFIG_DIR / "open-request", controller.open_chat)
+            )
+            request_watch.start()
+            app.request_watch = request_watch
+            if "--show" in sys.argv:
+                QTimer.singleShot(0, controller.open_chat)
+            LOG.info("Assistant ready; shortcut=%s", os.getenv("AGENT_HOTKEY", "cmd+f8"))
+            return app.exec()
+        except Exception as exc:
+            LOG.error("Client startup failed: %s", type(exc).__name__)
+            return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
