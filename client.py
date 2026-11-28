@@ -663,3 +663,42 @@ class Controller(QObject):
             # Invalidate the queued capture even if the user immediately reopens.
             self.generation += 1
             self.busy = False
+            self.hud.set_busy(False)
+        self.hud.hide()
+        self.hud.set_typing_enabled(False)
+        self.visible.clear()
+        # Keep only bounded text context in RAM so the hotkey can reopen this chat.
+
+    def check_listener(self):
+        if not self.keys.listener.is_alive():
+            LOG.error("Hotkey listener stopped; verify Accessibility and Input Monitoring permissions")
+            self.listener_watch.stop()
+            self.hud.status.setText(
+                "Keyboard shortcut unavailable. Check Accessibility permission, then restart the app. Use Open Assistant to access chat."
+            )
+
+    def shutdown(self):
+        self.keys.listener.stop()
+        self.pool.waitForDone(50000)
+
+
+def mac_permissions_granted() -> bool:
+    import ApplicationServices
+    import Quartz
+
+    screen = bool(Quartz.CGPreflightScreenCaptureAccess())
+    accessibility = bool(ApplicationServices.AXIsProcessTrusted())
+    LOG.info("Permissions: screen_recording=%s accessibility=%s", screen, accessibility)
+    return screen and accessibility
+
+
+def poll_open_request(path, open_window):
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        LOG.exception("Could not consume window-open request")
+        return False
+    open_window()
+    return True
