@@ -38,3 +38,44 @@ def test_mixed_dpi_uses_capture_dimensions_and_current_monitor(monkeypatch):
         return bytes(200 * 100 * 4), (200, 100)
 
     monkeypatch.setattr(native_capture, "capture_pixels", pixels)
+    from bridge import ScreenRequest
+
+    body, _ = capture_payload((-100, 0, 100, 50), "Describe")
+    request = ScreenRequest.model_validate_json(body)
+    assert (request.width, request.height) == (200, 100)
+    with pytest.raises(ValueError, match="layout changed"):
+        capture_payload((0, 0, 100, 50), "Describe")
+
+
+def test_hud_does_not_request_focus():
+    app = QApplication.instance() or QApplication([])
+    hud = HUD()
+    assert hud.testAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+    assert hud.testAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
+    assert hud.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    assert hud.input.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert not hud.input.isEnabled() and not hud.send.isEnabled()
+    assert hud.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert hud.text.focusPolicy() == Qt.FocusPolicy.NoFocus
+    hud.close()
+    app.processEvents()
+
+
+def test_typing_is_explicit_and_replies_do_not_change_focus_mode(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    hud = HUD()
+    activations = []
+    monkeypatch.setattr(hud, "activateWindow", lambda: activations.append(True))
+    hud.present("Ready", app.primaryScreen())
+    hud.set_busy(True)
+    hud.present("Working", app.primaryScreen())
+    assert not activations and hud.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    hud.typing.click()
+    assert activations == [True] and hud.isVisible()
+    assert not hud.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    assert hud.input.isEnabled() and not hud.send.isEnabled()
+    hud.input.setText("Draft")
+    hud.set_busy(False)
+    hud.present("Reply", app.primaryScreen())
+    assert activations == [True] and hud.input.text() == "Draft" and hud.send.isEnabled()
+    hud.typing.click()
