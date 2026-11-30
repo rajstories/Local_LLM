@@ -128,3 +128,49 @@ def test_hotkey_suppression_repeat_and_escape_scope(monkeypatch):
     events = []
     quartz = SimpleNamespace(
         kCGEventKeyDown=10,
+        kCGEventKeyUp=11,
+        kCGKeyboardEventKeycode=9,
+        CGEventGetIntegerValueField=lambda event, field: event.code,
+        CGEventGetFlags=lambda event: event.flags,
+    )
+    monkeypatch.setitem(sys.modules, "Quartz", quartz)
+    fake = SimpleNamespace(
+        code=100,
+        flags=0,
+        modifier_mask=15,
+        held=set(),
+        visible=SimpleNamespace(is_set=lambda: False),
+        trigger=SimpleNamespace(emit=lambda: events.append("trigger")),
+        dismiss=SimpleNamespace(emit=lambda: events.append("dismiss")),
+    )
+    f8, esc, other = [SimpleNamespace(code=code, flags=0) for code in (100, 53, 4)]
+    assert HotkeyBridge.intercept(fake, 10, f8) is None
+    assert HotkeyBridge.intercept(fake, 10, f8) is None
+    assert events == ["trigger"]
+    assert HotkeyBridge.intercept(fake, 11, f8) is None
+    assert HotkeyBridge.intercept(fake, 10, esc) is esc
+    assert HotkeyBridge.intercept(fake, 10, other) is other
+    fake.visible.is_set = lambda: True
+    assert HotkeyBridge.intercept(fake, 10, esc) is None
+    fake.visible.is_set = lambda: False
+    assert HotkeyBridge.intercept(fake, 11, esc) is None
+    assert events == ["trigger", "dismiss"]
+
+
+@pytest.mark.parametrize("screen,trusted", [(True, True), (True, False), (False, True)])
+def test_permissions_use_application_services(monkeypatch, screen, trusted):
+    monkeypatch.setitem(sys.modules, "Quartz", SimpleNamespace(CGPreflightScreenCaptureAccess=lambda: screen))
+    monkeypatch.setitem(
+        sys.modules, "ApplicationServices", SimpleNamespace(AXIsProcessTrusted=lambda: trusted)
+    )
+    assert mac_permissions_granted() is (screen and trusted)
+
+
+def test_command_f8_media_key_does_not_open_music(monkeypatch):
+    events = []
+    monkeypatch.setitem(
+        sys.modules,
+        "Quartz",
+        SimpleNamespace(
+            kCGEventKeyDown=10,
+            kCGEventKeyUp=11,
