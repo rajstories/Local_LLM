@@ -79,3 +79,52 @@ def test_typing_is_explicit_and_replies_do_not_change_focus_mode(monkeypatch):
     hud.present("Reply", app.primaryScreen())
     assert activations == [True] and hud.input.text() == "Draft" and hud.send.isEnabled()
     hud.typing.click()
+    assert hud.isVisible() and hud.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    assert hud.input.text() == "Draft" and not hud.input.isEnabled()
+    assert activations == [True]
+    hud.close()
+
+
+def test_native_host_dismissal_and_typing_do_not_recreate_qt_window(monkeypatch):
+    app = QApplication.instance() or QApplication([])
+    hud = HUD()
+    events = []
+
+    class Host:
+        def present(self, x, y, width, height):
+            events.append("present")
+            hud.resize(width, height)
+            hud.show()
+
+        def hide(self):
+            events.append("hide")
+
+        def set_typing_enabled(self, enabled):
+            events.append(("typing", enabled))
+
+        def request_keyboard_focus(self):
+            events.append("focus")
+
+    def forbidden(*args):
+        pytest.fail("Native-host mode must not activate or recreate Qt's top-level window")
+
+    hud.native_panel = Host()
+    monkeypatch.setattr(hud, "activateWindow", forbidden)
+    monkeypatch.setattr(hud, "setWindowFlag", forbidden)
+    hud.present("Reply", app.primaryScreen())
+    hud.set_typing_enabled(True)
+    hud.input.setText("Draft")
+    hud.hide()
+    hud.set_typing_enabled(False)
+    assert not hud.isVisible() and hud.input.text() == "Draft"
+    assert events == ["present", ("typing", True), "focus", "hide", ("typing", False)]
+    hud.present("Reopened", app.primaryScreen())
+    assert not hud.input.isEnabled()
+    hud.close()
+    assert events[-2:] == ["present", "hide"]
+
+
+def test_hotkey_suppression_repeat_and_escape_scope(monkeypatch):
+    events = []
+    quartz = SimpleNamespace(
+        kCGEventKeyDown=10,
