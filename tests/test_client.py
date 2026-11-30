@@ -174,3 +174,98 @@ def test_command_f8_media_key_does_not_open_music(monkeypatch):
         SimpleNamespace(
             kCGEventKeyDown=10,
             kCGEventKeyUp=11,
+            kCGKeyboardEventKeycode=9,
+            CGEventGetIntegerValueField=lambda event, field: event.code,
+            CGEventGetFlags=lambda event: event.flags,
+        ),
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "AppKit",
+        SimpleNamespace(
+            NSSystemDefined=14,
+            NSEvent=SimpleNamespace(eventWithCGEvent_=lambda event: event),
+        ),
+    )
+    fake = SimpleNamespace(
+        code=100,
+        flags=8,
+        modifier_mask=15,
+        held=set(),
+        visible=SimpleNamespace(is_set=lambda: False),
+        trigger=SimpleNamespace(emit=lambda: events.append("trigger")),
+        dismiss=SimpleNamespace(emit=lambda: events.append("dismiss")),
+    )
+
+    def media(flags, state, key=16):
+        return SimpleNamespace(flags=flags, subtype=lambda: 8, data1=lambda: (key << 16) | (state << 8))
+
+    plain = media(0, 0x0A)
+    assert HotkeyBridge.intercept(fake, 14, plain) is plain
+    volume = media(8, 0x0A, 0)
+    assert HotkeyBridge.intercept(fake, 14, volume) is volume
+    assert HotkeyBridge.intercept(fake, 14, media(8, 0x0A)) is None
+    assert HotkeyBridge.intercept(fake, 14, media(8, 0x0A)) is None
+    assert events == ["trigger"]
+    # Releasing Command first must still consume the matching F8 key-up.
+    assert HotkeyBridge.intercept(fake, 14, media(0, 0x0B)) is None
+    normal = SimpleNamespace(code=100, flags=8)
+    assert HotkeyBridge.intercept(fake, 10, normal) is None
+    assert events == ["trigger", "trigger"]
+
+
+@pytest.mark.parametrize(
+    "behavior,expected", [("accepted", True), ("ignored", False), ("raises", False), ("missing", False)]
+)
+def test_capture_exclusion_native_hint_fails_open(monkeypatch, behavior, expected):
+    import client
+
+    calls = []
+
+    class Window:
+        def setSharingType_(self, value):
+            calls.append(value)
+            if behavior == "raises":
+                raise RuntimeError("unsupported native setting")
+
+        def sharingType(self):
+            return 0 if behavior == "accepted" else 1
+
+    monkeypatch.setattr(client.sys, "platform", "darwin")
+    monkeypatch.setattr(client.QApplication, "platformName", lambda: "cocoa")
+    monkeypatch.delenv("AGENT_CAPTURE_EXCLUSION", raising=False)
+    monkeypatch.setitem(sys.modules, "AppKit", SimpleNamespace(NSWindowSharingNone=0))
+
+    def proxy(*, c_void_p):
+        assert c_void_p.value == 1234
+        return SimpleNamespace(window=lambda: None if behavior == "missing" else Window())
+
+    monkeypatch.setitem(sys.modules, "objc", SimpleNamespace(objc_object=proxy))
+    assert client.request_window_capture_exclusion(SimpleNamespace(winId=lambda: 1234)) is expected
+    assert calls == ([] if behavior == "missing" else [0])
+    monkeypatch.setenv("AGENT_CAPTURE_EXCLUSION", "0")
+    calls.clear()
+    assert client.request_window_capture_exclusion(SimpleNamespace(winId=lambda: 1234)) is False
+    assert not calls
+
+
+def test_hud_reopens_and_accepts_chat_when_native_hint_unavailable(monkeypatch):
+    import client
+
+    calls = []
+    monkeypatch.setattr(
+        client, "request_window_capture_exclusion", lambda widget: calls.append(widget) or False
+    )
+    app = QApplication.instance() or QApplication([])
+    hud = HUD()
+    submitted = []
+    hud.submitted.connect(lambda: submitted.append(hud.input.text()))
+    for _ in range(2):
+        hud.present("Existing reply", app.primaryScreen())
+        app.processEvents()
+        assert hud.isVisible() and hud.text.toPlainText() == "Existing reply"
+        hud.input.setText("Follow-up")
+        hud.input.returnPressed.emit()
+        hud.hide()
+    assert calls == [hud, hud] and submitted == ["Follow-up", "Follow-up"]
+    hud.close()
