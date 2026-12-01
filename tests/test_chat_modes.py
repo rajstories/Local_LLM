@@ -90,3 +90,96 @@ async def test_provider_text_history_and_no_image(tmp_path, provider, monkeypatc
         if provider == "chatgpt":
             events = [
                 {"type": "response.output_text.delta", "delta": "Answer"},
+                {"type": "response.completed"},
+            ]
+            return httpx.Response(200, content="".join("data: " + json.dumps(e) + "\n\n" for e in events))
+        if provider == "openai":
+            return httpx.Response(200, json={"choices": [{"message": {"content": "Answer"}}]})
+        return httpx.Response(200, json={"message": {"content": "Answer"}})
+
+    async def access_token(_):
+        return "test-token"
+
+    await router.http.aclose()
+    router.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    router.chatgpt = SimpleNamespace(access_token=access_token)
+    if provider == "gemini":
+
+        async def generate(**kwargs):
+            contents = kwargs["contents"]
+            assert [c.role for c in contents] == ["user", "model", "user"]
+            assert all(p.inline_data is None for c in contents for p in c.parts)
+            assert "Captured example" in contents[-1].parts[0].text
+            return SimpleNamespace(candidates=[], text="Answer")
+
+        monkeypatch.setattr(router.genai.aio.models, "generate_content", generate)
+    try:
+        assert await router.once(payload, None) == "Answer"
+    finally:
+        await router.close()
+
+
+def test_text_worker_followup_never_captures(monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+
+    import client
+
+    app = QApplication.instance() or QApplication([])
+    emitted = []
+
+    def forbidden(*args):
+        pytest.fail("Typed follow-up must not capture a screen")
+
+    async def send(url, secret, path, body):
+        payload = ScreenRequest.model_validate_json(body)
+        assert payload.mode == "chat" and payload.image_base64 is None
+        assert payload.screen_text == "OCR reference"
+        assert len(payload.history) == 2
+        body.clear()
+        return (
+            200,
+            ScreenResponse(ok=True, text="Reply", request_id=payload.request_id).model_dump_json().encode(),
+            1,
+        )
+
+    monkeypatch.setattr(client, "capture_request", forbidden)
+    monkeypatch.setattr(client, "send_signed", send)
+    worker = client.CaptureWorker(
+        1,
+        None,
+        "https://test",
+        b"x" * 32,
+        "Follow-up",
+        "chat",
+        "OCR reference",
+        [ChatTurn(role="user", content="First"), ChatTurn(role="assistant", content="Answer")],
+    )
+    worker.signals.result.connect(lambda generation, result: emitted.append(result))
+    worker.run()
+    app.processEvents()
+    assert emitted[0][0].ok and emitted[0][1] == "OCR reference"
+    assert worker.screen_text == "" and worker.history == []
+
+
+def test_native_ocr_synthetic_image():
+    pytest.importorskip("Vision")
+    from PIL import Image, ImageDraw, ImageFont
+
+    from client import extract_screen_text
+
+    with Image.new("RGB", (1000, 160), "white") as image:
+        draw = ImageDraw.Draw(image)
+        font = ImageFont.truetype("/System/Library/Fonts/Helvetica.ttc", 48)
+        draw.text((30, 40), "LOCAL OCR TEST 12345", font=font, fill="black")
+        result = extract_screen_text(image.tobytes("raw", "BGRX"), image.size)
+    assert "LOCAL OCR TEST 12345" in result
+
+
+def test_controller_capture_choice_chat_and_escape(monkeypatch):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtCore import QObject, Qt, pyqtSignal
+    from PyQt6.QtTest import QTest
+    from PyQt6.QtWidgets import QApplication
+
+    import client
