@@ -183,3 +183,83 @@ def test_controller_capture_choice_chat_and_escape(monkeypatch):
     from PyQt6.QtWidgets import QApplication
 
     import client
+
+    class Keys(QObject):
+        trigger = pyqtSignal()
+        dismiss = pyqtSignal()
+
+        def __init__(self, *args):
+            super().__init__()
+            self.listener = SimpleNamespace(start=lambda: None, stop=lambda: None, is_alive=lambda: True)
+
+    monkeypatch.setattr(client, "HotkeyBridge", Keys)
+    import Quartz
+
+    monkeypatch.setattr(Quartz, "CGPreflightScreenCaptureAccess", lambda: True)
+    app = QApplication.instance() or QApplication([])
+    controller = client.Controller(app, "https://test", b"x" * 32, "Describe", "cmd+f8")
+    started = []
+    monkeypatch.setattr(controller.pool, "start", lambda worker: started.append(worker))
+    controller.keys.trigger.emit()
+    assert controller.hud.isVisible() and not started
+    assert controller.hud.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    controller.hud.typing.click()
+    controller.hud.input.setText("Typed message")
+    QTest.keyClick(controller.hud.input, Qt.Key.Key_Return)
+    assert len(started) == 1 and started[0].geometry is None
+    controller.completed(controller.generation, (ScreenResponse(ok=True, text="Answer"), ""))
+    controller.hud.capture_text.click()
+    QTest.qWait(200)
+    assert len(started) == 2 and started[1].mode == "text" and started[1].geometry is not None
+    assert controller.hud.isVisible() and controller.busy
+    controller.completed(controller.generation, (ScreenResponse(ok=True, text="Read text"), "OCR"))
+    controller.hud.input.setText("Draft")
+    assert controller.hud.isVisible()
+    controller.hud.hide_button.click()
+    assert not controller.hud.isVisible()
+    controller.open_chat()
+    assert controller.hud.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
+    assert not controller.hud.input.isEnabled()
+    assert controller.screen_text == "OCR" and controller.hud.input.text() == "Draft"
+    controller.new_chat()
+    assert controller.history == [] and controller.screen_text == ""
+    controller.hud.capture_image.click()
+    assert controller.hud.isVisible() and controller.busy
+    assert len(started) == 3
+    controller.dismiss()
+    assert not controller.hud.isVisible()
+    controller.completed(controller.generation, (ScreenResponse(ok=True, text="Hidden reply"), ""))
+    assert not controller.hud.isVisible() and not controller.busy
+    controller.open_chat()
+    assert "Hidden reply" in controller.hud.text.toPlainText()
+    assert not hasattr(controller, "timer")
+    monkeypatch.setattr(Quartz, "CGPreflightScreenCaptureAccess", lambda: False)
+    count = len(started)
+    controller.capture("image")
+    assert len(started) == count and not controller.busy
+    assert "Screen Recording" in controller.hud.status.text()
+    controller.listener_watch.stop()
+    controller.hud.close()
+    unavailable = client.Controller(
+        app, "https://test", b"x" * 32, "Describe", "cmd+f8", hotkeys_enabled=False
+    )
+    assert not unavailable.listener_watch.isActive()
+    unavailable.open_chat()
+    assert unavailable.hud.isVisible()
+    assert "Shortcut access" in unavailable.hud.status.text()
+    unavailable.hud.close()
+
+
+def test_text_capture_has_no_image_payload(monkeypatch):
+    import client
+    import native_capture
+
+    def forbid_encode(*args):
+        pytest.fail("Text capture must not encode a JPEG for upload")
+
+    monkeypatch.setattr(native_capture, "capture_pixels", lambda geometry: (bytes(100 * 50 * 4), (100, 50)))
+    monkeypatch.setattr(client, "extract_screen_text", lambda raw, size: "Screen reference")
+    monkeypatch.setattr(client, "encode_capture", forbid_encode)
+    payload = client.capture_request((0, 0, 100, 50), "Explain", "text")
+    assert payload.mode == "chat" and payload.screen_text == "Screen reference"
+    assert payload.image_base64 is payload.width is payload.height is None
