@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Local assistant focus check</title>
+<style>
+body { margin: 32px; background: #f4f6fb; color: #172033; font: 18px system-ui; }
+button,input { padding: 12px; margin: 6px; font: inherit; }
+pre { white-space: pre-wrap; font-size: 14px; }
+:fullscreen { background: #f4f6fb; overflow: auto; }
+</style>
+<h1>Local assistant focus check</h1>
+<p>This page records only its own browser events in memory. It uploads nothing,
+captures no screen, and does not emulate any assessment platform.</p>
+<button id="clear">Clear events</button>
+<button id="fullscreen">Enter fullscreen</button>
+<button id="exit">Exit fullscreen</button>
+<label>Typing check <input id="typing" autocomplete="off"></label>
+<p id="status"></p>
+<pre id="events"></pre>
+<script>
+"use strict";
+const events = [];
+const status = document.querySelector("#status");
+const output = document.querySelector("#events");
+function render() {
+  status.textContent = `Focused: ${document.hasFocus()} | Visible: ${document.visibilityState} | Fullscreen: ${Boolean(document.fullscreenElement)}`;
+  output.textContent = events.join("\n");
+}
+function record(type, detail = "") {
+  events.push(`${new Date().toISOString()} ${type} ${detail}`);
+  if (events.length > 200) events.shift();
+  render();
+}
+window.addEventListener("focus", () => record("focus"));
+window.addEventListener("blur", () => record("blur"));
+document.addEventListener("visibilitychange", () => record("visibilitychange", document.visibilityState));
+document.addEventListener("fullscreenchange", () => record("fullscreenchange", String(Boolean(document.fullscreenElement))));
+document.addEventListener("fullscreenerror", () => record("fullscreenerror"));
+for (const type of ["keydown", "keyup"]) {
+  window.addEventListener(type, event => record(type,
+    `${event.code} meta=${event.metaKey} ctrl=${event.ctrlKey} alt=${event.altKey} shift=${event.shiftKey} repeat=${event.repeat}`));
+}
+document.querySelector("#clear").onclick = () => { events.length = 0; render(); };
+document.querySelector("#fullscreen").onclick = async () => {
+  try { await document.documentElement.requestFullscreen(); }
+  catch (error) { record("fullscreen request failed", error.name); }
+};
+document.querySelector("#exit").onclick = async () => {
+  if (!document.fullscreenElement) return;
+  try { await document.exitFullscreen(); }
+  catch (error) { record("fullscreen exit failed", error.name); }
+};
+render();
+</script>
+</html>
