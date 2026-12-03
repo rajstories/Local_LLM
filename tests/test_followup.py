@@ -70,3 +70,76 @@ def test_remote_deployment_scopes_upload_and_cleans_staging(monkeypatch, tmp_pat
 
     monkeypatch.setattr(deploy_remote, "run_ssh", ssh)
     monkeypatch.setattr(deploy_remote.subprocess, "run", scp)
+    deploy_remote.deploy(
+        argparse.Namespace(
+            target="root@200.141.3.170",
+            domain="agent.example.com",
+            certificate="/etc/tls/fullchain.pem",
+            private_key="/etc/tls/key.pem",
+            env_file=str(env_file),
+            ssh_key=None,
+        )
+    )
+    assert ["systemctl", "is-active", "screen-agent.service"] in operations
+    assert operations[-1] == ["rm", "-rf", "--", "/tmp/screen-agent.abcdefghij"]
+
+
+def test_traefik_route_preserves_existing_proxy(monkeypatch):
+    commands = []
+    proxy = {
+        "HostConfig": {"NetworkMode": "host"},
+        "Config": {
+            "Cmd": [
+                "--providers.docker=true",
+                "--certificatesresolvers.letsencrypt.acme.httpchallenge=true",
+                "--entrypoints.websecure.address=:443",
+            ]
+        },
+        "Image": "sha256:test-image",
+    }
+
+    def docker(*args, **kwargs):
+        commands.append(args)
+        return SimpleNamespace(stdout=json.dumps([proxy]) if args[0] == "inspect" else "")
+
+    monkeypatch.setattr(configure_traefik, "docker", docker)
+    configure_traefik.configure("agent.example.com", "existing-proxy")
+    run = commands[-1]
+    assert run[:2] == ("run", "-d")
+    assert "--network" in run and "none" in run
+    assert run[-2:] == ("sha256:test-image", "infinity")
+    assert "traefik.http.services.screen-agent.loadbalancer.server.url=http://127.0.0.1:8765" in run
+    assert not any(c[0] in {"restart", "stop", "rm", "pull"} for c in commands)
+
+
+def test_traefik_rejects_injection_and_wrong_network(monkeypatch):
+    with pytest.raises(ValueError):
+        configure_traefik.route_labels("example.com`) || Host(`evil.test")
+    monkeypatch.setattr(
+        configure_traefik,
+        "docker",
+        lambda *args: SimpleNamespace(stdout=json.dumps([{"HostConfig": {"NetworkMode": "bridge"}}])),
+    )
+    with pytest.raises(ValueError, match="host network"):
+        configure_traefik.configure("agent.example.com", "existing-proxy")
+
+
+def test_handoff_retains_registration_without_duplicate_refresh_tokens(tmp_path):
+    path = tmp_path / "chatgpt.json"
+    path.write_text(
+        json.dumps(
+            {
+                "client_id": "oaiapp_test",
+                "subject": "user",
+                "access_token": "secret",
+                "refresh_token": "refresh-secret",
+                "id_token": "id-secret",
+                "expires_at": 3600,
+            }
+        )
+    )
+    path.chmod(0o600)
+    deploy_remote.retire_imported_credentials(path, "root@vps")
+    result = json.loads(path.read_text())
+    assert result == {"client_id": "oaiapp_test", "subject": "user", "refresh_owner": "root@vps"}
+    assert path.stat().st_mode & 0o777 == 0o600
