@@ -52,3 +52,57 @@ def configure(domain: str, proxy: str) -> None:
     existing = docker("ps", "-aq", "--filter", f"name=^/{name}$").stdout.strip()
     if existing:
         old = json.loads(docker("inspect", name).stdout)[0]
+        old_labels = old["Config"].get("Labels") or {}
+        if old_labels.get("com.screenagent.managed") != "true":
+            raise ValueError("Refusing to replace a container not owned by Screen Agent")
+        if all(old_labels.get(k) == v for k, v in labels.items()):
+            docker("start", name)
+            print("Existing Screen Agent TLS route is ready.")
+            return
+        docker("rm", "-f", name)
+    command = [
+        "run",
+        "-d",
+        "--name",
+        name,
+        "--restart",
+        "unless-stopped",
+        "--network",
+        "none",
+        "--user",
+        "65534:65534",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit",
+        "8",
+        "--memory",
+        "16m",
+        "--log-driver",
+        "none",
+        "--entrypoint",
+        "/bin/sleep",
+    ]
+    for key, value in labels.items():
+        command.extend(["--label", f"{key}={value}"])
+    docker(*command, image, "infinity")
+    print("Screen Agent TLS route registered with existing Traefik; ACME issuance is asynchronous.")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("domain")
+    parser.add_argument("--proxy", default="traefik-yo6d-traefik-1")
+    args = parser.parse_args()
+    try:
+        configure(args.domain, args.proxy)
+        return 0
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Traefik setup failed ({type(exc).__name__}). Check existing proxy configuration.")
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
