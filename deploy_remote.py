@@ -140,3 +140,51 @@ def deploy(args) -> None:
             ["--traefik", args.domain, f"{stage}/server.env", f"{stage}/chatgpt.json" if credentials else "-"]
             if proxy == "traefik"
             else [args.domain, args.certificate, args.private_key, f"{stage}/server.env"]
+        )
+        run_ssh(
+            options,
+            args.target,
+            [
+                "bash",
+                f"{stage}/deploy_server.sh",
+                *installer_args,
+            ],
+            timeout=1800,
+        )
+        run_ssh(options, args.target, ["systemctl", "is-active", "screen-agent.service"])
+        run_ssh(options, args.target, ["journalctl", "-u", "screen-agent.service", "-n", "20", "--no-pager"])
+        if credentials:
+            retire_imported_credentials(credentials, args.target)
+    finally:
+        try:
+            run_ssh(options, args.target, ["rm", "-rf", "--", stage])
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            print(
+                f"Remote staging cleanup failed; remove {stage} on the VPS (it contains credentials).",
+                file=sys.stderr,
+            )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("domain", nargs="?", default=os.getenv("DOMAIN"))
+    parser.add_argument("certificate", nargs="?", default=os.getenv("TLS_FULLCHAIN"))
+    parser.add_argument("private_key", nargs="?", default=os.getenv("TLS_PRIVATE_KEY"))
+    parser.add_argument("env_file", nargs="?", default=os.getenv("SERVER_ENV_FILE"))
+    parser.add_argument("--target", default=os.getenv("VPS_TARGET", "root@200.141.3.170"))
+    parser.add_argument("--ssh-key", default=os.getenv("VPS_SSH_KEY"))
+    parser.add_argument("--proxy", choices=["nginx", "traefik"], default="nginx")
+    parser.add_argument("--chatgpt-credentials")
+    args = parser.parse_args()
+    try:
+        deploy(args)
+        return 0
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            print(exc.stderr.strip(), file=sys.stderr)
+        print(f"Deployment failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
