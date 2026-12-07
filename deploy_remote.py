@@ -64,3 +64,79 @@ def deploy(args) -> None:
     proxy = getattr(args, "proxy", "nginx")
     for value in () if proxy == "traefik" else (args.certificate, args.private_key):
         if not value or not value.startswith("/") or any(c in value for c in "\r\n\x00"):
+            raise ValueError("Supply absolute VPS paths for TLS_FULLCHAIN and TLS_PRIVATE_KEY")
+    if not args.env_file:
+        raise ValueError("Supply SERVER_ENV_FILE pointing to your private local server dotenv file")
+    env_file = Path(args.env_file).expanduser().resolve(strict=True)
+    if env_file.stat().st_mode & 0o077:
+        raise ValueError("Server dotenv file must be private: chmod 600 the file")
+    credentials = getattr(args, "chatgpt_credentials", None)
+    if credentials:
+        credentials = Path(credentials).expanduser().resolve(strict=True)
+        if credentials.stat().st_mode & 0o077:
+            raise ValueError("ChatGPT credentials must have mode 600")
+        if proxy != "traefik":
+            raise ValueError("Automated ChatGPT credential import currently requires --proxy traefik")
+        record = json.loads(credentials.read_text())
+        if not all(record.get(field) for field in ("access_token", "refresh_token", "client_id")):
+            raise ValueError(
+                "No local ChatGPT session to import; omit --chatgpt-credentials after deployment"
+            )
+    options = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=8",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]
+    if args.ssh_key:
+        identity = Path(args.ssh_key).expanduser().resolve(strict=True)
+        options += ["-i", str(identity), "-o", "IdentitiesOnly=yes"]
+    source = Path(__file__).resolve().parent
+    for name in SERVER_FILES:
+        if not (source / name).is_file():
+            raise ValueError(f"Missing deployment file: {name}")
+    # Retry only the read-only connection preflight. Never automatically replay
+    # an interrupted installer: its remote outcome may be unknown.
+    for attempt in range(3):
+        try:
+            run_ssh(options, args.target, ["true"], capture=True)
+            break
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if attempt == 2:
+                raise
+            time.sleep(0.25 * 2**attempt)
+    stage = run_ssh(
+        options, args.target, ["mktemp", "-d", "/tmp/screen-agent.XXXXXXXXXX"], capture=True
+    ).stdout.strip()
+    if not re.fullmatch(r"/tmp/screen-agent\.[a-zA-Z0-9]{10}", stage):
+        raise ValueError("Remote staging path was not valid")
+    try:
+        with tempfile.TemporaryDirectory(prefix="screen-agent-upload-") as temporary:
+            archive = Path(temporary) / "payload.tar.gz"
+            with tarfile.open(archive, "w:gz") as bundle:
+                for name in SERVER_FILES:
+                    bundle.add(source / name, arcname=name)
+                bundle.add(env_file, arcname="server.env")
+                if credentials:
+                    bundle.add(credentials, arcname="chatgpt.json")
+            archive.chmod(0o600)
+            subprocess.run(
+                ["scp", *options, str(archive), f"{args.target}:{stage}/payload.tar.gz"],
+                check=True,
+                timeout=25,
+            )
+        run_ssh(options, args.target, ["tar", "-xzf", f"{stage}/payload.tar.gz", "-C", stage])
+        # SSH keepalives cap a dead connection. The remote OS/package install may
+        # legitimately run for minutes; application HTTP calls remain capped at 25s.
+        installer_args = (
+            ["--traefik", args.domain, f"{stage}/server.env", f"{stage}/chatgpt.json" if credentials else "-"]
+            if proxy == "traefik"
+            else [args.domain, args.certificate, args.private_key, f"{stage}/server.env"]
