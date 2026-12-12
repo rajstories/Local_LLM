@@ -107,3 +107,112 @@ never shell-source it):
 
 | Variable | Value |
 | --- | --- |
+| `AGENT_SECRET` | Required 64 hex characters; generate using `python3 -c 'import secrets; print(secrets.token_hex(32))'` |
+| `VISION_PROVIDER` | `chatgpt`, `gemini`, `openai`, or `ollama` |
+| `CHATGPT_CREDENTIALS_FILE` | Private Screen Agent OAuth record for `chatgpt`; see `CHATGPT_SETUP.md` |
+| `VISION_MODEL` | An available vision model ID; required for OpenAI-compatible/Ollama |
+| `GEMINI_API_KEY` | Required for Gemini |
+| `OPENAI_API_KEY` | Required for OpenAI-compatible; ignored for Gemini |
+| `OLLAMA_API_KEY` | Optional, only for an authenticated Ollama endpoint |
+| `VISION_BASE_URL` | OpenAI-compatible base including `/v1`, or Ollama origin; HTTPS except loopback |
+| `MAX_CONCURRENCY` | Default `2`, allowed 1–8; use 1 for constrained Ollama |
+| `UPSTREAM_TIMEOUT_SECONDS` | Default `6`, allowed 0.1–6 |
+| `OPENAI_TOKEN_PARAMETER` | Default `max_completion_tokens`; `max_tokens` for compatible servers that require it |
+
+The Gemini default is `gemini-2.5-flash`; set `VISION_MODEL=gemini-2.5-flash-lite`
+to select the alternative. Google currently lists neither with a shutdown date,
+but restricts 2.5 access to projects that have used those models previously.
+Confirm project access with `--live`. There is no automatic substitution that could change costs or send a screen
+to another provider. Provider failures fall through to a structured error for
+the HUD. Ollama must already be running with a vision-capable model installed;
+the bridge does not download model weights. CPU inference on this VPS can exceed
+the short deadline, particularly during cold loading.
+
+With the four paths/values set in your shell, run:
+
+```bash
+chmod 600 "$SERVER_ENV_FILE"
+sudo ./deploy_server.sh "$DOMAIN" "$TLS_FULLCHAIN" "$TLS_PRIVATE_KEY" "$SERVER_ENV_FILE"
+```
+
+From a Mac, the same script delegates to `deploy_remote.py`, transfers only the
+server files and your private server dotenv file over SSH, runs the installer on
+the VPS, and prints bounded service status and recent logs:
+
+```bash
+./deploy_server.sh "$DOMAIN" "$REMOTE_TLS_FULLCHAIN" "$REMOTE_TLS_PRIVATE_KEY" "$SERVER_ENV_FILE" \
+  --target root@200.141.3.170 --ssh-key "$SSH_KEY_PATH"
+```
+
+Certificate paths in this command are on the VPS; the dotenv file and SSH key
+are local. Omit `--ssh-key` to use your authorized default SSH identity/agent.
+The SSH host must already be trusted in `known_hosts`. With no positional
+arguments, it uses `DOMAIN`, `TLS_FULLCHAIN`, `TLS_PRIVATE_KEY` and
+`SERVER_ENV_FILE` from the shell environment, and otherwise reports missing
+configuration. It does not ask for or store SSH passwords.
+
+The installer copies code into `/opt/screen-agent`, secrets into
+`/etc/screen-agent/.env` (root:agentrunner, 0640), and creates
+`/var/lib/screen-agent` through systemd. Code remains root-owned. It uses
+`agentrunner`, restart throttling, a 2 GiB memory limit, read-only system access,
+no Linux capabilities, no core dumps, and limited file descriptors/tasks.
+
+Inspect with `systemctl status screen-agent` and `journalctl -u screen-agent`.
+Application/access logs omit screenshots, prompts, secrets and provider bodies.
+The public proxy buffers neither uploads nor responses; screenshot uploads are
+not spooled to disk by nginx. Protect the VPS swap/backups according to your own
+data retention requirements.
+
+## Loop 3: macOS installation and operation
+
+Use Python 3.12+ on the target Mac architecture. Create a private client dotenv
+file with `AGENT_URL` (the HTTPS origin), the matching `AGENT_SECRET`, and
+optionally `AGENT_HOTKEY` (default `cmd+f8`) and `AGENT_PROMPT`. Do not copy provider
+API keys to the Mac. Hotkeys support F1–F20 optionally prefixed with any of
+`ctrl+`, `alt+`, `shift+`, `cmd+`; for example `ctrl+alt+f8`.
+
+```bash
+chmod 600 "$CLIENT_ENV_FILE"
+./setup_mac.sh "$CLIENT_ENV_FILE" --autostart
+```
+
+Omit `--autostart` to launch manually. The script builds an app with
+`LSUIElement=true`, high-DPI support, and a stable bundle identifier. It installs
+to `~/Applications/Xe labs Startup.app`; configuration lives in
+`~/Library/Application Support/ScreenAgent/.env` (0600). `CODESIGN_IDENTITY` can
+select a Developer ID certificate; otherwise the local build is ad-hoc signed.
+Rebuilding/ad-hoc signing can require granting permissions again.
+
+In **System Settings → Privacy & Security**, manually add/enable Xe labs Startup.app
+under Screen Recording (called Screen & System Audio Recording on some macOS
+versions), Device Control and Data Access (Accessibility on older macOS), and
+Input Monitoring if requested. Only screen access
+is used; the app never captures audio. macOS will not let an installer silently
+grant these permissions. Relaunch after granting them.
+
+Use `open -g "$HOME/Applications/Xe labs Startup.app"` to start. If using the optional
+login agent, its plist takes effect next login; the installer prints the command
+to load it immediately. Stop in Activity Monitor or with `pkill -x "Xe labs Startup"`.
+To disable login launch, unload its plist with `launchctl bootout` and remove it.
+Missing permissions produce a bounded diagnostic log and exit rather than a
+prompt/audio notification. A file lock prevents duplicate instances.
+
+Press Command+F8. The F8 binding accepts both function-key events and the
+Play/Pause media-key event with the configured modifiers; plain Play/Pause
+remains unchanged with the default Command+F8 configuration. Global hotkeys may be
+unavailable during macOS Secure Input. No sound API or notification API is used.
+
+Click Capture Text to read the screen locally, or Capture Image to send a JPEG.
+The HUD stays visible during capture and inference. Apple ScreenCaptureKit
+(macOS 14+) captures the chosen display while excluding this process’s windows
+from its own screenshot. This does not exclude the HUD from other apps’ screen
+sharing or recording. A new capture starts a new conversation. Image encoding uses the returned
+pixel dimensions and preserves aspect ratio; Qt positions the HUD using logical
+available geometry. If monitor geometry cannot be matched safely, the capture
+fails explicitly instead of cropping an arbitrary monitor. Rotation, hotplug,
+mixed Retina/non-Retina scales, fullscreen Spaces and multiple displays need
+acceptance testing on the intended Mac.
+
+The HUD also requests the legacy macOS `NSWindowSharingNone` flag on its own
+window when shown. This is only a compatibility hint: macOS accepting the value
+does not establish that another app's recording excludes the window. Unsupported
