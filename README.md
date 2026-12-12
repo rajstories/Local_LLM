@@ -216,3 +216,97 @@ acceptance testing on the intended Mac.
 The HUD also requests the legacy macOS `NSWindowSharingNone` flag on its own
 window when shown. This is only a compatibility hint: macOS accepting the value
 does not establish that another app's recording excludes the window. Unsupported
+or rejected calls do not interrupt the HUD. To disable the request, set
+`AGENT_CAPTURE_EXCLUSION=0` in the client dotenv and restart the app. This setting
+does not change focus, mouse handling, capture filters, or system permissions.
+
+The translucent HUD opens with keyboard focus disabled. Capture buttons and
+incoming replies do not request activation. Click **Enable typing (takes focus)**
+to enable the composer, then press Enter or Send. Typing necessarily moves keyboard
+focus away from your other application; **Stop typing** disables the composer
+again without discarding the draft. Follow-ups use text only; images are not retained or
+resent. Image follow-ups use the previous answer, so capture again for details
+that were not described. Text captures retain up to 12,000 OCR characters, plus
+up to three recent question/answer pairs within 24,000 characters. OCR can misread
+small text or complex layouts; use Image when visual details matter.
+
+The **Hide** button or Esc hides the HUD; Command+F8 reopens the current conversation
+with typing disabled. Hide avoids needing the browser's fullscreen Escape key.
+New chat clears
+the text context. Context stays only in client memory until cleared or the app
+exits. There is no automatic dismissal. Replies and errors received after Esc
+remain hidden until Command+F8 reopens the chat. Only the configured chord and Esc while the HUD is visible
+are consumed. Rapid presses do not queue captures. OCR, compression, and all networking
+run in one worker; Qt does not block on capture/network waits. This design keeps
+the GUI responsive but does not establish a measured 60 fps guarantee.
+
+These focus settings do not bypass an assessment platform's monitoring. A platform
+may still flag shortcuts, external applications, clicks outside its window, or
+fullscreen changes. No alert-free behavior is guaranteed. For a monitored session,
+use only assistance permitted by its rules; reviewing questions after the session
+avoids interacting with the assistant during the assessment.
+
+## Memory, deadlines and transfer latency
+
+JPEG quality stays at 72. Width is at most 1600 pixels, height at most 4096, and
+pixels at most 4 million. The encoder shrinks further until JPEG size is at most
+160 KiB, before base64 encoding. The server accepts at most 384 KiB JPEG to leave
+protocol headroom. Raw capture and Pillow buffers are released when encoding
+finishes. Temporary base64/model objects are released when serialization finishes.
+The transport owns a single bytearray and clears it immediately after the last
+upload chunk is sent, or on failure/cancellation. It retains no screenshot history.
+CPython reference release is not guaranteed OS memory return or secure zeroization;
+TLS/socket libraries may retain short-lived chunks. Forcing full `gc.collect()`
+does not improve release of these noncyclic buffers and would add pauses.
+
+The client has a **25-second total network deadline**, including connection
+retries at 0.25 and 0.5 seconds. After upload begins, ambiguous network failures
+are not automatically replayed: the bytes are discarded and the user can make a
+fresh capture. This avoids retaining image buffers or duplicating inference on a
+lost response. Providers get three attempts with the same exponential delays,
+6 seconds per attempt (18 for ChatGPT plan inference), a 20-second overall inference cap, and disabled SDK
+retries. The server has a 23-second request cap and a 4-second upload cap. Provider
+429 and transient failures are retried within those caps; permanent errors are not.
+
+At 160 KiB JPEG, base64 adds about one third, before JSON/TLS overhead. Upload
+time alone is approximately 175 ms at 10 Mbps or 350 ms at 5 Mbps, plus network
+RTT and TLS. **A universal sub-250 ms latency guarantee is not possible**, and
+inference adds further latency. Benchmark the deployment rather than assuming
+this target. The synthetic tiny-image probe measures connectivity, not realistic
+screen transfer or model performance.
+
+## Loop 4: verification
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements-test.txt
+.venv/bin/python -m pytest -q tests
+.venv/bin/ruff check .
+bash -n deploy_server.sh setup_mac.sh
+.venv/bin/python test_bridge.py --env "$CLIENT_ENV_FILE"
+.venv/bin/python test_bridge.py --env "$CLIENT_ENV_FILE" --live
+.venv/bin/python test_bridge.py --env "$CLIENT_ENV_FILE" --remote-url "$AGENT_URL" --live --max-latency-ms 2000
+```
+
+The first probe verifies authenticated health and a real 1×1 JPEG upload with
+HTTP 200, request-ID matching, body release and round-trip/server timing. Live
+mode additionally calls the selected model and fails on an error. Some providers
+reject 1×1 images; this is correctly reported, not counted as successful inference.
+Local HTTP diagnostics require `--url http://127.0.0.1:8765 --allow-loopback`.
+Remote traffic uses HTTPS on port 443, not plaintext HTTP on port 8000.
+
+Local deterministic tests exercise signatures, tampering, expiry, persistent
+replay protection, chunked/body limits, JPEG parsing, schema limits, busy slots,
+fallback errors, retries/deadlines, adapters and upload buffer ownership. They
+do not prove external provider availability, VPS deployment or macOS permissions.
+See `VALIDATION.md` for checks actually executed in this workspace.
+
+## Primary implementation references
+
+- [Google GenAI SDK async usage and HTTP options](https://github.com/googleapis/python-genai/blob/main/README.md)
+- [Google Gemini model retirement dates](https://ai.google.dev/gemini-api/docs/deprecations)
+- [OpenAI-compatible Chat Completions schema](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+- [Ollama chat API](https://docs.ollama.com/api/chat)
+- [Qt nonactivating tool-window flags](https://doc.qt.io/qt-6/qt.html)
+- [MSS capture dimensions and monitor API](https://python-mss.readthedocs.io/latest/usage.html)
+- [pynput event suppression on macOS](https://pynput.readthedocs.io/en/latest/faq.html)
